@@ -35,6 +35,10 @@ skipper.upload.maximum_data_size=278528
 # USB CDC/HID on the USB-C DRP connector
 skipper.vid.0=0x0483
 skipper.pid.0=0x5740
+# On-board DAPLink on the Debug port (standard Arm DAPLink IDs, shared with
+# other DAPLink boards)
+skipper.vid.1=0x0D28
+skipper.pid.1=0x0204
 
 skipper.debug.svd_file={runtime.tools.STM32_SVD.path}/svd/STM32H5xx/STM32H523.svd
 
@@ -81,7 +85,10 @@ skipper.menu.usb.HID=HID (keyboard and mouse)
 skipper.menu.usb.HID.build.enable_usb={build.usb_flags} -DUSBD_USE_HID_COMPOSITE
 
 # Optimizations
-skipper.menu.opt.osstd=Smallest (-Os default)
+# The first entry is the default: -Og keeps Sketch > Debug usable.
+skipper.menu.opt.ogstd=Debug (-Og)
+skipper.menu.opt.ogstd.build.flags.optimize=-Og
+skipper.menu.opt.osstd=Smallest (-Os)
 skipper.menu.opt.osstd.build.flags.optimize=-Os
 skipper.menu.opt.oslto=Smallest (-Os) with LTO
 skipper.menu.opt.oslto.build.flags.optimize=-Os -flto
@@ -97,15 +104,15 @@ skipper.menu.opt.o3std=Fastest (-O3)
 skipper.menu.opt.o3std.build.flags.optimize=-O3
 skipper.menu.opt.o3lto=Fastest (-O3) with LTO
 skipper.menu.opt.o3lto.build.flags.optimize=-O3 -flto
-skipper.menu.opt.ogstd=Debug (-Og)
-skipper.menu.opt.ogstd.build.flags.optimize=-Og
 skipper.menu.opt.o0std=No Optimization (-O0)
 skipper.menu.opt.o0std.build.flags.optimize=-O0
 
 # Debug information
-skipper.menu.dbg.none=None
+# The first entry is the default. Symbols only live in the .elf on the PC;
+# they take no flash on the board.
 skipper.menu.dbg.enable_sym=Symbols Enabled (-g)
 skipper.menu.dbg.enable_sym.build.flags.debug=-g -DNDEBUG
+skipper.menu.dbg.none=None
 skipper.menu.dbg.enable_log=Core logs Enabled
 skipper.menu.dbg.enable_log.build.flags.debug=
 skipper.menu.dbg.enable_all=Core Logs and Symbols Enabled (-g)
