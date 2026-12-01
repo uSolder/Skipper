@@ -40,7 +40,7 @@ _estack = ORIGIN(RAM) + LENGTH(RAM); /* end of "RAM" Ram type memory */
 _sstack = _estack - _Min_Stack_Size;
 
 _Min_Heap_Size = 0x200; /* required amount of heap */
-_Min_Stack_Size = 0x2000; /* required amount of stack (8 KiB; enforced by MSPLIM on H5) */
+_Min_Stack_Size = DEFINED(LD_STACK_SIZE) ? LD_STACK_SIZE : 0x4000; /* Tools > Stack size; enforced by MSPLIM on H5 */
 
 /* Memories definition */
 MEMORY
