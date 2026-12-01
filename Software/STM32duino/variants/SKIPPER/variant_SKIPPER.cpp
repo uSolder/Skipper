@@ -274,6 +274,44 @@ WEAK void SystemClock_Config(void)
   }
 }
 
+#if defined(HAL_SD_MODULE_ENABLED)
+/*
+ * microSD pin setup, used by the STM32SD library in place of its weak default.
+ *
+ * The default sets the SDMMC pins to very-high speed. Only CLK has a series
+ * resistor on Skipper, so CMD and D0-D3 switch with very fast, unterminated
+ * edges. With USART3 transmitting at the same time this froze the MCU on the
+ * prototype. Medium speed is still enough for a 25 MHz SD clock.
+ *
+ * Do not enable SD_HW_FLOW_CTRL on this board, it makes the freeze worse.
+ */
+#include "PeripheralPins.h"
+#include "PortNames.h"
+#include "stm32yyxx_ll_gpio.h"
+
+static void sdPinInit(PinName pin, const PinMap *map)
+{
+  pinmap_pinout(pin, map);
+  LL_GPIO_SetPinSpeed(get_GPIO_Port(STM_PORT(pin)), STM_LL_GPIO_PIN(pin),
+                      LL_GPIO_SPEED_FREQ_MEDIUM);
+}
+
+void BSP_SD_MspInit(SD_HandleTypeDef *hsd, void *Params)
+{
+  (void)hsd;
+  (void)Params;
+
+  sdPinInit(digitalPinToPinName(SDX_D0), PinMap_SD_DATA0);
+  sdPinInit(digitalPinToPinName(SDX_D1), PinMap_SD_DATA1);
+  sdPinInit(digitalPinToPinName(SDX_D2), PinMap_SD_DATA2);
+  sdPinInit(digitalPinToPinName(SDX_D3), PinMap_SD_DATA3);
+  sdPinInit(digitalPinToPinName(SDX_CMD), PinMap_SD_CMD);
+  sdPinInit(digitalPinToPinName(SDX_CK), PinMap_SD_CK);
+
+  __HAL_RCC_SDMMC1_CLK_ENABLE();
+}
+#endif /* HAL_SD_MODULE_ENABLED */
+
 #ifdef __cplusplus
 }
 #endif
