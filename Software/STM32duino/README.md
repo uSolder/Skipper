@@ -13,7 +13,8 @@ small `Skipper` library with examples.
 
 ## Installation
 
-1. In the Arduino IDE open *File > Preferences* and add both of these to
+1. In the Arduino IDE open *File > Preferences* (on macOS: *Arduino IDE >
+   Settings*) and add both of these to
    *Additional boards manager URLs*:
 
    ```text
