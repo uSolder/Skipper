@@ -26,6 +26,9 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install STMicroelectronics:stm32@3.1.0
 
+      - name: Install libraries used by examples
+        run: arduino-cli lib install "STM32duino STM32SD" FatFs
+
       - name: Link platform into sketchbook
         run: |
           sketchbook="$(arduino-cli config get directories.user)"

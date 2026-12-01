@@ -10,6 +10,7 @@ menu.usb=USB support (if available)
 menu.opt=Optimize
 menu.dbg=Debug symbols and core logs
 menu.rtlib=C Runtime Library
+menu.stack=Stack size
 menu.upload_method=Upload method
 
 ################################################################################
@@ -128,3 +129,20 @@ skipper.menu.rtlib.nanofps=Newlib Nano + Float Printf/Scanf
 skipper.menu.rtlib.nanofps.build.flags.ldspecs=--specs=nano.specs -u _printf_float -u _scanf_float
 skipper.menu.rtlib.full=Newlib Standard
 skipper.menu.rtlib.full.build.flags.ldspecs=
+
+# Main stack size
+# The H5 enforces the stack limit in hardware (MSPLIM): a sketch that needs
+# more stack faults with a stack overflow instead of overwriting memory.
+# The first entry is the default.
+skipper.menu.stack.16k=16 KiB (default)
+skipper.menu.stack.16k.build.stack_size=0x4000
+skipper.menu.stack.8k=8 KiB
+skipper.menu.stack.8k.build.stack_size=0x2000
+skipper.menu.stack.32k=32 KiB
+skipper.menu.stack.32k.build.stack_size=0x8000
+skipper.menu.stack.64k=64 KiB
+skipper.menu.stack.64k.build.stack_size=0x10000
+
+# Passes the menu value to variants/SKIPPER/ldscript.ld. The core leaves
+# compiler.c.elf.extra_flags empty.
+skipper.compiler.c.elf.extra_flags=-Wl,--defsym=LD_STACK_SIZE={build.stack_size}

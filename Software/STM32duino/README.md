@@ -83,6 +83,14 @@ The defaults are set up for it: *Tools > Optimize > Debug (-Og)* and
 stay in the .elf on the PC and use no flash on the board. For the smallest
 or fastest code, pick another *Optimize* setting.
 
+## Stack size
+
+*Tools > Stack size* sets the main stack: 16 KiB by default, or 8, 32 or
+64 KiB. The STM32H5 enforces this limit in hardware, so a sketch that needs
+more stack than it has stops with a stack overflow fault and looks frozen.
+If a sketch hangs in deep code (SD card, USB, `String` or `printf`-heavy
+code), try a bigger stack first.
+
 ## Serial ports
 
 | Object | Peripheral | Pins | Where |
@@ -143,7 +151,8 @@ SPIClass SPI_2(PIN_SPI2_MOSI, PIN_SPI2_MISO, PIN_SPI2_SCK, PIN_SPI2_SS);
 
 The microSD slot works with the
 [STM32duino STM32SD](https://github.com/stm32duino/STM32SD) library and
-needs no pin setup.
+needs no pin setup; see the **SDCard** example. Install STM32SD from the
+Library Manager first.
 
 Skipper has no user push button: SW2 is RESET and SW3 is BOOT0. Use the DIP
 switch for user input.
@@ -171,6 +180,8 @@ Under *File > Examples > Skipper*, using plain Arduino functions:
 * **Blink**: the LED.
 * **DipSwitch**: prints the DIP switch as a number.
 * **PowerStatus**: shows which supplies are present.
+* **SDCard**: logs a line to the microSD card every second; read, delete or
+  pause the log from the Serial Monitor. Needs the STM32duino STM32SD library.
 * **SerialPorts**: connects UART header 1 to the Serial Monitor.
 
 ## CAN: the SkipperCAN library
