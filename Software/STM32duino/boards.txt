@@ -28,9 +28,6 @@ skipper.build.float-abi=-mfloat-abi=hard
 skipper.build.flash_offset=0x0
 skipper.build.st_extra_flags=-D{build.product_line} {build.enable_usb} {build.xSerial}
 skipper.build.extra_flags='-DUSB_MANUFACTURER_STRING="uSolder"' '-DUSB_PRODUCT_STRING="Skipper"'
-# STM32SD block transfers go through variants/SKIPPER/skipper_sd.c (SDMMC DMA).
-# The first flag is the core's default compiler.ldflags.
-skipper.compiler.ldflags=-Wl,--no-warn-rwx-segments -Wl,--wrap=BSP_SD_ReadBlocks -Wl,--wrap=BSP_SD_WriteBlocks -Wl,--wrap=BSP_SD_GetCardState
 
 skipper.upload.maximum_size=524288
 skipper.upload.maximum_data_size=278528
@@ -89,17 +86,24 @@ skipper.menu.usb.HID.build.enable_usb={build.usb_flags} -DUSBD_USE_HID_COMPOSITE
 
 # Optimizations
 # The first entry is the default: -Og keeps Sketch > Debug usable.
-# No LTO options: LTO bypasses the --wrap SD fixes above.
 skipper.menu.opt.ogstd=Debug (-Og)
 skipper.menu.opt.ogstd.build.flags.optimize=-Og
 skipper.menu.opt.osstd=Smallest (-Os)
 skipper.menu.opt.osstd.build.flags.optimize=-Os
+skipper.menu.opt.oslto=Smallest (-Os) with LTO
+skipper.menu.opt.oslto.build.flags.optimize=-Os -flto
 skipper.menu.opt.o1std=Fast (-O1)
 skipper.menu.opt.o1std.build.flags.optimize=-O1
+skipper.menu.opt.o1lto=Fast (-O1) with LTO
+skipper.menu.opt.o1lto.build.flags.optimize=-O1 -flto
 skipper.menu.opt.o2std=Faster (-O2)
 skipper.menu.opt.o2std.build.flags.optimize=-O2
+skipper.menu.opt.o2lto=Faster (-O2) with LTO
+skipper.menu.opt.o2lto.build.flags.optimize=-O2 -flto
 skipper.menu.opt.o3std=Fastest (-O3)
 skipper.menu.opt.o3std.build.flags.optimize=-O3
+skipper.menu.opt.o3lto=Fastest (-O3) with LTO
+skipper.menu.opt.o3lto.build.flags.optimize=-O3 -flto
 skipper.menu.opt.o0std=No Optimization (-O0)
 skipper.menu.opt.o0std.build.flags.optimize=-O0
 

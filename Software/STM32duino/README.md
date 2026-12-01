@@ -143,10 +143,12 @@ SPIClass SPI_2(PIN_SPI2_MOSI, PIN_SPI2_MISO, PIN_SPI2_SCK, PIN_SPI2_SS);
 
 The microSD slot works with the
 [STM32duino STM32SD](https://github.com/stm32duino/STM32SD) library and
-needs no pin setup. On Skipper the library's block reads and writes use the
-SDMMC's own DMA, so Serial, CAN and other interrupts can run during card
-access. A transfer that doesn't finish within 2 seconds is aborted and
-reported as an error.
+needs no pin setup. Underneath, Skipper uses its own SD layer modelled on
+ST's STM32CubeH5 SD example: block reads and writes use the SDMMC's DMA and
+finish on the SDMMC1 interrupt, so Serial, CAN and other interrupts keep
+running during card access. A transfer that doesn't finish within 2 seconds
+is aborted and reported as an error. This works with every *Optimize* option,
+including LTO.
 
 Skipper has no user push button: SW2 is RESET and SW3 is BOOT0. Use the DIP
 switch for user input.

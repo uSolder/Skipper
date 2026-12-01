@@ -10,26 +10,28 @@
  *******************************************************************************
  */
 /*
- * microSD support for the STM32SD library on Skipper.
+ * microSD low-level layer for Skipper, used underneath STM32SD and FatFs.
  *
- * STM32SD moves block data by polling the SDMMC FIFO with the CPU. Any
- * interrupt that lands in the middle of a block (Serial, CAN, SysTick) can
- * starve the FIFO, and on the prototype that froze the whole MCU. Here the
- * block transfers go through the SDMMC's own DMA (IDMA) instead, so the data
- * keeps moving while interrupts run.
+ * It follows ST's STM32CubeH5 SD reference (STM32H573I-DK, sd_diskio_dma):
+ * - Blocks move with HAL_SD_ReadBlocks_DMA / HAL_SD_WriteBlocks_DMA (SDMMC
+ *   internal DMA).
+ * - The SDMMC1 interrupt is enabled and SDMMC1_IRQHandler calls
+ *   HAL_SD_IRQHandler (through a pointer set by BSP_SD_MspInit). Completion comes from HAL_SD_RxCpltCallback,
+ *   HAL_SD_TxCpltCallback and HAL_SD_ErrorCallback.
+ * - The card state (CMD13) is only checked after the transfer-complete
+ *   callback, with a timeout, and never back-to-back.
  *
- * - BSP_SD_ReadBlocks/WriteBlocks/GetCardState are not weak in STM32SD, so boards.txt
- *   redirects them here with -Wl,--wrap.
- * - BSP_SD_MspInit (weak in STM32SD) hands us the SD handle and sets the pins
- *   up at medium speed.
- * - Completion is found by polling the SDMMC status flags. The SDMMC
- *   interrupt is never enabled, so sketches without SD are not affected.
- *   This file is only linked in when a sketch uses STM32SD.
- * - Each transfer gives up after SKIPPER_SD_TIMEOUT_MS and aborts, instead
- *   of the library's 0xFFFFFFFF ms.
- * - BSP_SD_GetCardState (CMD13) is wrapped too, see cardState() below.
+ * How it is hooked in: variant_SKIPPER.h renames BSP_SD_ReadBlocks,
+ * BSP_SD_WriteBlocks and BSP_SD_GetCardState to the SkipperSD_ versions
+ * below, but only inside FatFs's sources. That is decided at compile time, so
+ * it works with every optimize option including LTO. STM32SD's own
+ * BSP_SD_Init etc. are unchanged, and this file is only linked into sketches
+ * that use FatFs/STM32SD.
  *
- * Do not define SD_HW_FLOW_CTRL for this board, it made the freeze worse.
+ * BSP_SD_MspInit/MspDeInit (weak in STM32SD) are replaced here: they keep the
+ * SD pins at medium speed and turn the SDMMC1 interrupt on and off.
+ *
+ * Do not define SD_HW_FLOW_CTRL for this board.
  */
 #if defined(ARDUINO_SKIPPER)
 #include "pins_arduino.h"
@@ -42,29 +44,52 @@
 #include "PortNames.h"
 #include "stm32yyxx_ll_gpio.h"
 
+/* Longest wait for one transfer, and for the card to become ready after it */
 #ifndef SKIPPER_SD_TIMEOUT_MS
 #define SKIPPER_SD_TIMEOUT_MS   2000U
 #endif
 
-/* Minimum time between CMD13 status polls while the card is busy */
+/* Minimum time between CMD13 card-state checks while the card is busy */
 #ifndef SKIPPER_SD_POLL_US
 #define SKIPPER_SD_POLL_US      200U
 #endif
 
-/* Same values as MSD_OK / MSD_ERROR in STM32SD's bsp_sd.h */
+/* SDMMC1 interrupt priority: below UART (1) so Serial isn't held up */
+#ifndef SKIPPER_SD_IRQ_PRIO
+#define SKIPPER_SD_IRQ_PRIO     2U
+#endif
+
+/* Same values as MSD_OK / MSD_ERROR and SD_TRANSFER_OK / _BUSY in STM32SD */
 #define SKIPPER_SD_OK           ((uint8_t)0x00)
 #define SKIPPER_SD_ERROR        ((uint8_t)0x01)
 
 #define SKIPPER_SD_BLOCK_SIZE   512U
 
-#define SKIPPER_SD_DONE_FLAGS   (SDMMC_FLAG_DATAEND | SDMMC_FLAG_DCRCFAIL | \
-                                 SDMMC_FLAG_DTIMEOUT | SDMMC_FLAG_RXOVERR | \
-                                 SDMMC_FLAG_TXUNDERR)
+/* Kept out of line so the call path stays visible in the .elf with LTO */
+#define SKIPPER_SD_NOINLINE     __attribute__((noinline))
+
+uint8_t BSP_SD_GetCardState(void);
 
 static SD_HandleTypeDef *sdHandle;
 
+/*
+ * The core archive is linked whole, so SDMMC1_IRQHandler is always in the
+ * vector table. It reaches HAL_SD_IRQHandler through this pointer, which only
+ * BSP_SD_MspInit sets; sketches without SD then don't pull in the HAL SD code.
+ */
+static void (*volatile sdIrqHandler)(SD_HandleTypeDef *hsd);
+
+static volatile bool rxDone;
+static volatile bool txDone;
+static volatile bool xferError;
+
 /* IDMA needs word-aligned buffers; unaligned FatFs buffers go through this. */
 static uint32_t alignedBlock[SKIPPER_SD_BLOCK_SIZE / 4U];
+
+/* ---------------------------------------------------------------------------
+ * MSP: pins, clock, interrupt
+ */
+static PinName sdPins[6];
 
 static void sdPinInit(PinName pin, const PinMap *map)
 {
@@ -73,47 +98,82 @@ static void sdPinInit(PinName pin, const PinMap *map)
                       LL_GPIO_SPEED_FREQ_MEDIUM);
 }
 
-void BSP_SD_MspInit(SD_HandleTypeDef *hsd, void *Params)
+SKIPPER_SD_NOINLINE void BSP_SD_MspInit(SD_HandleTypeDef *hsd, void *Params)
 {
   (void)Params;
   sdHandle = hsd;
 
-  sdPinInit(digitalPinToPinName(SDX_D0), PinMap_SD_DATA0);
-  sdPinInit(digitalPinToPinName(SDX_D1), PinMap_SD_DATA1);
-  sdPinInit(digitalPinToPinName(SDX_D2), PinMap_SD_DATA2);
-  sdPinInit(digitalPinToPinName(SDX_D3), PinMap_SD_DATA3);
-  sdPinInit(digitalPinToPinName(SDX_CMD), PinMap_SD_CMD);
-  sdPinInit(digitalPinToPinName(SDX_CK), PinMap_SD_CK);
+  sdPins[0] = digitalPinToPinName(SDX_D0);
+  sdPins[1] = digitalPinToPinName(SDX_D1);
+  sdPins[2] = digitalPinToPinName(SDX_D2);
+  sdPins[3] = digitalPinToPinName(SDX_D3);
+  sdPins[4] = digitalPinToPinName(SDX_CMD);
+  sdPins[5] = digitalPinToPinName(SDX_CK);
+
+  sdPinInit(sdPins[0], PinMap_SD_DATA0);
+  sdPinInit(sdPins[1], PinMap_SD_DATA1);
+  sdPinInit(sdPins[2], PinMap_SD_DATA2);
+  sdPinInit(sdPins[3], PinMap_SD_DATA3);
+  sdPinInit(sdPins[4], PinMap_SD_CMD);
+  sdPinInit(sdPins[5], PinMap_SD_CK);
 
   __HAL_RCC_SDMMC1_CLK_ENABLE();
+
+  sdIrqHandler = HAL_SD_IRQHandler;
+  HAL_NVIC_SetPriority(SDMMC1_IRQn, SKIPPER_SD_IRQ_PRIO, 0);
+  HAL_NVIC_EnableIRQ(SDMMC1_IRQn);
 }
 
-static uint32_t timeoutMs(uint32_t requested)
+SKIPPER_SD_NOINLINE void BSP_SD_MspDeInit(SD_HandleTypeDef *hsd, void *Params)
 {
-  return (requested < SKIPPER_SD_TIMEOUT_MS) ? requested : SKIPPER_SD_TIMEOUT_MS;
+  (void)hsd;
+  (void)Params;
+
+  HAL_NVIC_DisableIRQ(SDMMC1_IRQn);
+  for (uint32_t i = 0; i < 6U; i++) {
+    HAL_GPIO_DeInit(get_GPIO_Port(STM_PORT(sdPins[i])), STM_GPIO_PIN(sdPins[i]));
+  }
+  __HAL_RCC_SDMMC1_CLK_DISABLE();
 }
 
-static uint8_t abortTransfer(void)
-{
-  HAL_SD_Abort(sdHandle);
-  return SKIPPER_SD_ERROR;
-}
-
-/*
- * Ask the card for its state (CMD13). FatFs calls this in a tight loop while
- * the card programs after a write.
- *
- * On the prototype the MCU froze inside the CMD13 response poll
- * (SDMMC_GetCmdResp1, stalled on the SDMMC1->STA read) when an interrupt
- * landed during it. So interrupts are off for the command and its response
- * only, which takes tens of microseconds. The response loop counts CPU
- * cycles rather than using HAL_GetTick, so it still times out with
- * interrupts off.
- *
- * While the card is busy, CMD13 goes out at most every SKIPPER_SD_POLL_US
- * instead of back-to-back (one write used to cause thousands of them).
+/* ---------------------------------------------------------------------------
+ * Interrupt and HAL callbacks
  */
-static HAL_SD_CardStateTypeDef cardState(void)
+SKIPPER_SD_NOINLINE void SDMMC1_IRQHandler(void)
+{
+  void (*handler)(SD_HandleTypeDef *hsd) = sdIrqHandler;
+
+  if ((handler != NULL) && (sdHandle != NULL)) {
+    handler(sdHandle);
+  }
+}
+
+SKIPPER_SD_NOINLINE void HAL_SD_RxCpltCallback(SD_HandleTypeDef *hsd)
+{
+  (void)hsd;
+  rxDone = true;
+}
+
+SKIPPER_SD_NOINLINE void HAL_SD_TxCpltCallback(SD_HandleTypeDef *hsd)
+{
+  (void)hsd;
+  txDone = true;
+}
+
+SKIPPER_SD_NOINLINE void HAL_SD_ErrorCallback(SD_HandleTypeDef *hsd)
+{
+  (void)hsd;
+  xferError = true;
+}
+
+/* ---------------------------------------------------------------------------
+ * Card state (CMD13)
+ *
+ * Interrupts are off only for the command and its response (tens of
+ * microseconds); HAL's response wait counts CPU cycles, so it still times out.
+ * While the card is busy, checks are at least SKIPPER_SD_POLL_US apart.
+ */
+SKIPPER_SD_NOINLINE static HAL_SD_CardStateTypeDef cardState(void)
 {
   static uint32_t lastPollUs;
   static bool lastBusy;
@@ -135,84 +195,78 @@ static HAL_SD_CardStateTypeDef cardState(void)
   return state;
 }
 
-uint8_t __real_BSP_SD_GetCardState(void);
-
-uint8_t __wrap_BSP_SD_GetCardState(void)
+/* After a transfer completes, wait (bounded) until the card is ready again. */
+static uint8_t waitCardReady(void)
 {
-  if (sdHandle == NULL) {
-    return __real_BSP_SD_GetCardState();
-  }
-  /* SD_TRANSFER_OK / SD_TRANSFER_BUSY in STM32SD's bsp_sd.c */
-  return (cardState() == HAL_SD_CARD_TRANSFER) ? 0U : 1U;
-}
+  uint32_t start = HAL_GetTick();
 
-/* The card is busy for a while after each write; wait until it takes data. */
-static uint8_t waitCardReady(uint32_t start, uint32_t timeout)
-{
   while (cardState() != HAL_SD_CARD_TRANSFER) {
-    if ((HAL_GetTick() - start) >= timeout) {
+    if ((HAL_GetTick() - start) >= SKIPPER_SD_TIMEOUT_MS) {
       return SKIPPER_SD_ERROR;
     }
   }
   return SKIPPER_SD_OK;
 }
 
-/* Poll for the end of an IDMA transfer and let the HAL finish it. */
-static uint8_t waitTransfer(uint32_t start, uint32_t timeout)
-{
-  while (sdHandle->State == HAL_SD_STATE_BUSY) {
-    if (__HAL_SD_GET_FLAG(sdHandle, SDMMC_FLAG_IDMATE)) {
-      /* IDMA bus error, which the HAL does not handle */
-      __HAL_SD_CLEAR_FLAG(sdHandle, SDMMC_FLAG_IDMATE);
-      return abortTransfer();
-    }
-    if (__HAL_SD_GET_FLAG(sdHandle, SKIPPER_SD_DONE_FLAGS)) {
-      HAL_SD_IRQHandler(sdHandle);
-    } else if ((HAL_GetTick() - start) >= timeout) {
-      return abortTransfer();
-    }
-  }
-  return (sdHandle->ErrorCode == HAL_SD_ERROR_NONE) ? SKIPPER_SD_OK : SKIPPER_SD_ERROR;
-}
-
-static uint8_t readDMA(uint8_t *buf, uint32_t block, uint32_t count, uint32_t timeout)
+/* ---------------------------------------------------------------------------
+ * Transfers
+ */
+SKIPPER_SD_NOINLINE static uint8_t waitDone(volatile bool *done)
 {
   uint32_t start = HAL_GetTick();
-  if (waitCardReady(start, timeout) != SKIPPER_SD_OK) {
+
+  while (!*done && !xferError) {
+    if ((HAL_GetTick() - start) >= SKIPPER_SD_TIMEOUT_MS) {
+      HAL_SD_Abort(sdHandle);
+      return SKIPPER_SD_ERROR;
+    }
+  }
+  if (xferError) {
     return SKIPPER_SD_ERROR;
   }
+  return waitCardReady();
+}
+
+SKIPPER_SD_NOINLINE static uint8_t readDMA(uint8_t *buf, uint32_t block, uint32_t count)
+{
+  rxDone = false;
+  xferError = false;
   if (HAL_SD_ReadBlocks_DMA(sdHandle, buf, block, count) != HAL_OK) {
     return SKIPPER_SD_ERROR;
   }
-  return waitTransfer(start, timeout);
+  return waitDone(&rxDone);
 }
 
-static uint8_t writeDMA(const uint8_t *buf, uint32_t block, uint32_t count, uint32_t timeout)
+SKIPPER_SD_NOINLINE static uint8_t writeDMA(const uint8_t *buf, uint32_t block, uint32_t count)
 {
-  uint32_t start = HAL_GetTick();
-  if (waitCardReady(start, timeout) != SKIPPER_SD_OK) {
-    return SKIPPER_SD_ERROR;
-  }
+  txDone = false;
+  xferError = false;
   if (HAL_SD_WriteBlocks_DMA(sdHandle, (uint8_t *)buf, block, count) != HAL_OK) {
     return SKIPPER_SD_ERROR;
   }
-  return waitTransfer(start, timeout);
+  return waitDone(&txDone);
 }
 
-uint8_t __wrap_BSP_SD_ReadBlocks(uint32_t *pData, uint32_t ReadAddr,
-                                 uint32_t NumOfBlocks, uint32_t Timeout)
+/* ---------------------------------------------------------------------------
+ * Replacements for STM32SD's BSP_SD_ReadBlocks/WriteBlocks/GetCardState,
+ * called by FatFs's sd_diskio.c (see variant_SKIPPER.h).
+ * The Timeout argument (0xFFFFFFFF ms from FatFs) is replaced by
+ * SKIPPER_SD_TIMEOUT_MS.
+ */
+SKIPPER_SD_NOINLINE uint8_t SkipperSD_ReadBlocks(uint32_t *pData, uint32_t ReadAddr,
+                             uint32_t NumOfBlocks, uint32_t Timeout)
 {
   uint8_t *dst = (uint8_t *)pData;
-  uint32_t timeout = timeoutMs(Timeout);
+  (void)Timeout;
 
   if (sdHandle == NULL) {
     return SKIPPER_SD_ERROR;
   }
   if (((uint32_t)dst & 3U) == 0U) {
-    return readDMA(dst, ReadAddr, NumOfBlocks, timeout);
+    return readDMA(dst, ReadAddr, NumOfBlocks);
   }
   for (uint32_t i = 0; i < NumOfBlocks; i++) {
-    if (readDMA((uint8_t *)alignedBlock, ReadAddr + i, 1U, timeout) != SKIPPER_SD_OK) {
+    if (readDMA((uint8_t *)alignedBlock, ReadAddr + i, 1U) != SKIPPER_SD_OK) {
       return SKIPPER_SD_ERROR;
     }
     memcpy(dst + (i * SKIPPER_SD_BLOCK_SIZE), alignedBlock, SKIPPER_SD_BLOCK_SIZE);
@@ -220,25 +274,33 @@ uint8_t __wrap_BSP_SD_ReadBlocks(uint32_t *pData, uint32_t ReadAddr,
   return SKIPPER_SD_OK;
 }
 
-uint8_t __wrap_BSP_SD_WriteBlocks(uint32_t *pData, uint32_t WriteAddr,
-                                  uint32_t NumOfBlocks, uint32_t Timeout)
+SKIPPER_SD_NOINLINE uint8_t SkipperSD_WriteBlocks(uint32_t *pData, uint32_t WriteAddr,
+                              uint32_t NumOfBlocks, uint32_t Timeout)
 {
   const uint8_t *src = (const uint8_t *)pData;
-  uint32_t timeout = timeoutMs(Timeout);
+  (void)Timeout;
 
   if (sdHandle == NULL) {
     return SKIPPER_SD_ERROR;
   }
   if (((uint32_t)src & 3U) == 0U) {
-    return writeDMA(src, WriteAddr, NumOfBlocks, timeout);
+    return writeDMA(src, WriteAddr, NumOfBlocks);
   }
   for (uint32_t i = 0; i < NumOfBlocks; i++) {
     memcpy(alignedBlock, src + (i * SKIPPER_SD_BLOCK_SIZE), SKIPPER_SD_BLOCK_SIZE);
-    if (writeDMA((const uint8_t *)alignedBlock, WriteAddr + i, 1U, timeout) != SKIPPER_SD_OK) {
+    if (writeDMA((const uint8_t *)alignedBlock, WriteAddr + i, 1U) != SKIPPER_SD_OK) {
       return SKIPPER_SD_ERROR;
     }
   }
   return SKIPPER_SD_OK;
+}
+
+SKIPPER_SD_NOINLINE uint8_t SkipperSD_GetCardState(void)
+{
+  if (sdHandle == NULL) {
+    return BSP_SD_GetCardState();
+  }
+  return (cardState() == HAL_SD_CARD_TRANSFER) ? SKIPPER_SD_OK : SKIPPER_SD_ERROR;
 }
 
 #endif /* HAL_SD_MODULE_ENABLED */
