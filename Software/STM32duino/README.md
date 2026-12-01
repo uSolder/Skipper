@@ -77,8 +77,10 @@ installed; press RESET after uploading with them to run the sketch.
 ## Debugging
 
 *Sketch > Debug* in Arduino IDE 2 works through the same DAPLink and OpenOCD.
-Select *Tools > Debug symbols and core logs > Symbols Enabled (-g)* and
-*Tools > Optimize > Debug (-Og)* first for useful breakpoints and variables.
+The defaults are set up for it: *Tools > Optimize > Debug (-Og)* and
+*Tools > Debug symbols and core logs > Symbols Enabled (-g)*. The symbols
+stay in the .elf on the PC and use no flash on the board. For the smallest
+or fastest code, pick another *Optimize* setting.
 
 ## Serial ports
 
