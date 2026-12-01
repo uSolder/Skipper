@@ -396,17 +396,6 @@
   #define SDX_CK                PC12
 #endif
 
-// FatFs's SD driver (sd_diskio.c) uses Skipper's SD layer in skipper_sd.c
-// (SDMMC1 DMA with interrupt completion) instead of STM32SD's polled one.
-// FF_DEFINED is only set here when this header is reached from inside ff.h,
-// which is the case for FatFs sources but not for STM32SD's bsp_sd.c or
-// sketches. This is a compile-time rename, so it also holds with LTO.
-#if defined(FF_DEFINED) && defined(HAL_SD_MODULE_ENABLED)
-  #define BSP_SD_ReadBlocks     SkipperSD_ReadBlocks
-  #define BSP_SD_WriteBlocks    SkipperSD_WriteBlocks
-  #define BSP_SD_GetCardState   SkipperSD_GetCardState
-#endif
-
 // Oscillators
 #define HSE_VALUE               8000000UL   // X1, 8 MHz crystal
 // X2 is a 32.768 kHz crystal: the HAL default LSE_VALUE applies
