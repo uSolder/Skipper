@@ -100,16 +100,16 @@ pin 10 is GND. Arduino pin numbers count along the headers, so
 
 | Signal | H1 (J2) | H2 (J3) | H3 (J4) | H4 (J5) | H5 (J6) | H6 (J9) | H7 (J10) | H8 (J11) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| P1 (pin 2) | D0 PA4 A0 | D8 PB2 LED | D16 PE0 | D24 PB7 | D32 PD4 | D40 PD15 | D48 PE14 | D56 PC0 A8 |
+| P1 (pin 2) | D0 PA4 A0 | D8 PB2 | D16 PE0 | D24 PB7 | D32 PD4 | D40 PD15 | D48 PE14 | D56 PC0 A8 |
 | P2 (pin 3) | D1 PA3 A1 | D9 PF10 | D17 PF3 | D25 PB6 | D33 PD3 | D41 PD14 | D49 PE13 | D57 PB1 A9 |
-| P3 (pin 4) | D2 PA2 A2 | D10 PF9 | D18 PF2 | D26 PB5 | D34 PA15 | D42 PD13 | D50 PE12 | D58 PB0 A10 |
+| P3 (pin 4) | D2 PA2 A2 | D10 PF9 | D18 PF2 | D26 PB5 | D34 PA15 | D42 PD13 LED | D50 PE12 | D58 PB0 A10 |
 | P4 (pin 5) | D3 PA1 A3 | D11 PF8 | D19 PE6 | D27 PB4 | D35 PC7 | D43 PD12 | D51 PE11 | D59 PC5 A11 |
 | P5 (pin 6) | D4 PA0 A4 | D12 PF7 | D20 PE5 | D28 PG15 | D36 PC6 | D44 PD11 | D52 PE10 | D60 PC4 A12 |
 | P6 (pin 7) | D5 PC3 A5 | D13 PF6 | D21 PE4 | D29 PG14 | D37 PG8 | D45 PD10 | D53 PE9 | D61 PA7 A13 |
 | P7 (pin 8) | D6 PC2 A6 | D14 PF5 | D22 PE3 | D30 PG13 | D38 PG7 | D46 PB10 | D54 PE8 | D62 PA6 A14 |
 | P8 (pin 9) | D7 PC1 A7 | D15 PF4 | D23 PE2 | D31 PG12 | D39 PG6 | D47 PE15 | D55 PE7 | D63 PA5 A15 |
 
-PB2 (H2P1) also drives the red user LED, `LED_BUILTIN`.
+PD13 (H6P3) also drives the red user LED, `LED_BUILTIN`.
 
 ### On-board functions
 

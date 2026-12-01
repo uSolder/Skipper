@@ -17,11 +17,11 @@
  * wired to on-board functions:
  *
  *   D0  - D7   Header 1 (J2)   pins 2-9      D0-D7 are also A0-A7
- *   D8  - D15  Header 2 (J3)   pins 2-9      D8 (PB2) drives the user LED
+ *   D8  - D15  Header 2 (J3)   pins 2-9
  *   D16 - D23  Header 3 (J4)   pins 2-9
  *   D24 - D31  Header 4 (J5)   pins 2-9
  *   D32 - D39  Header 5 (J6)   pins 2-9
- *   D40 - D47  Header 6 (J9)   pins 2-9
+ *   D40 - D47  Header 6 (J9)   pins 2-9      D42 (PD13) drives the user LED
  *   D48 - D55  Header 7 (J10)  pins 2-9
  *   D56 - D63  Header 8 (J11)  pins 2-9      D56-D63 are also A8-A15
  *   D64 - D111 Dedicated on-board signals (see below)
@@ -43,7 +43,7 @@
 #define PC2                     PIN_A6  // D6,  H1P7
 #define PC1                     PIN_A7  // D7,  H1P8
 // Header 2 (J3)
-#define PB2                     8       // H2P1, user LED (D1)
+#define PB2                     8       // H2P1
 #define PF10                    9       // H2P2
 #define PF9                     10      // H2P3
 #define PF8                     11      // H2P4
@@ -81,7 +81,7 @@
 // Header 6 (J9)
 #define PD15                    40      // H6P1
 #define PD14                    41      // H6P2
-#define PD13                    42      // H6P3
+#define PD13                    42      // H6P3, user LED
 #define PD12                    43      // H6P4
 #define PD11                    44      // H6P5
 #define PD10                    45      // H6P6
@@ -226,9 +226,9 @@
 // Example: SKIPPER_HEADER_PIN(2, 1) == PB2.
 #define SKIPPER_HEADER_PIN(h, p) (((h) - 1) * 8 + ((p) - 1))
 
-// On-board LED pin number (red LED D1, active high)
+// On-board LED pin number (red LED, active high)
 #ifndef LED_BUILTIN
-  #define LED_BUILTIN           PB2
+  #define LED_BUILTIN           PD13
 #endif
 #define LED_RED                 LED_BUILTIN
 

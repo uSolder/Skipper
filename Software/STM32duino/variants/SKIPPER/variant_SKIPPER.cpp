@@ -26,7 +26,7 @@ const PinName digitalPin[] = {
   PC_2,   // D6/A6
   PC_1,   // D7/A7
   // Header 2 (J3)
-  PB_2,   // D8, LED
+  PB_2,   // D8
   PF_10,  // D9
   PF_9,   // D10
   PF_8,   // D11
@@ -64,7 +64,7 @@ const PinName digitalPin[] = {
   // Header 6 (J9)
   PD_15,  // D40
   PD_14,  // D41
-  PD_13,  // D42
+  PD_13,  // D42, LED
   PD_12,  // D43
   PD_11,  // D44
   PD_10,  // D45
