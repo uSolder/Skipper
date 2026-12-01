@@ -30,7 +30,7 @@ skipper.build.st_extra_flags=-D{build.product_line} {build.enable_usb} {build.xS
 skipper.build.extra_flags='-DUSB_MANUFACTURER_STRING="uSolder"' '-DUSB_PRODUCT_STRING="Skipper"'
 # STM32SD block transfers go through variants/SKIPPER/skipper_sd.c (SDMMC DMA).
 # The first flag is the core's default compiler.ldflags.
-skipper.compiler.ldflags=-Wl,--no-warn-rwx-segments -Wl,--wrap=BSP_SD_ReadBlocks -Wl,--wrap=BSP_SD_WriteBlocks
+skipper.compiler.ldflags=-Wl,--no-warn-rwx-segments -Wl,--wrap=BSP_SD_ReadBlocks -Wl,--wrap=BSP_SD_WriteBlocks -Wl,--wrap=BSP_SD_GetCardState
 
 skipper.upload.maximum_size=524288
 skipper.upload.maximum_data_size=278528

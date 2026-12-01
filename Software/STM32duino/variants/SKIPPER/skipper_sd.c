@@ -18,7 +18,7 @@
  * block transfers go through the SDMMC's own DMA (IDMA) instead, so the data
  * keeps moving while interrupts run.
  *
- * - BSP_SD_ReadBlocks/WriteBlocks are not weak in STM32SD, so boards.txt
+ * - BSP_SD_ReadBlocks/WriteBlocks/GetCardState are not weak in STM32SD, so boards.txt
  *   redirects them here with -Wl,--wrap.
  * - BSP_SD_MspInit (weak in STM32SD) hands us the SD handle and sets the pins
  *   up at medium speed.
@@ -27,6 +27,7 @@
  *   This file is only linked in when a sketch uses STM32SD.
  * - Each transfer gives up after SKIPPER_SD_TIMEOUT_MS and aborts, instead
  *   of the library's 0xFFFFFFFF ms.
+ * - BSP_SD_GetCardState (CMD13) is wrapped too, see cardState() below.
  *
  * Do not define SD_HW_FLOW_CTRL for this board, it made the freeze worse.
  */
@@ -34,13 +35,20 @@
 #include "pins_arduino.h"
 
 #if defined(HAL_SD_MODULE_ENABLED)
+#include <stdbool.h>
 #include <string.h>
+#include "clock.h"
 #include "PeripheralPins.h"
 #include "PortNames.h"
 #include "stm32yyxx_ll_gpio.h"
 
 #ifndef SKIPPER_SD_TIMEOUT_MS
 #define SKIPPER_SD_TIMEOUT_MS   2000U
+#endif
+
+/* Minimum time between CMD13 status polls while the card is busy */
+#ifndef SKIPPER_SD_POLL_US
+#define SKIPPER_SD_POLL_US      200U
 #endif
 
 /* Same values as MSD_OK / MSD_ERROR in STM32SD's bsp_sd.h */
@@ -91,10 +99,57 @@ static uint8_t abortTransfer(void)
   return SKIPPER_SD_ERROR;
 }
 
+/*
+ * Ask the card for its state (CMD13). FatFs calls this in a tight loop while
+ * the card programs after a write.
+ *
+ * On the prototype the MCU froze inside the CMD13 response poll
+ * (SDMMC_GetCmdResp1, stalled on the SDMMC1->STA read) when an interrupt
+ * landed during it. So interrupts are off for the command and its response
+ * only, which takes tens of microseconds. The response loop counts CPU
+ * cycles rather than using HAL_GetTick, so it still times out with
+ * interrupts off.
+ *
+ * While the card is busy, CMD13 goes out at most every SKIPPER_SD_POLL_US
+ * instead of back-to-back (one write used to cause thousands of them).
+ */
+static HAL_SD_CardStateTypeDef cardState(void)
+{
+  static uint32_t lastPollUs;
+  static bool lastBusy;
+  HAL_SD_CardStateTypeDef state;
+  uint32_t primask;
+
+  if (lastBusy) {
+    while ((getCurrentMicros() - lastPollUs) < SKIPPER_SD_POLL_US) {
+    }
+  }
+
+  primask = __get_PRIMASK();
+  __disable_irq();
+  state = HAL_SD_GetCardState(sdHandle);
+  __set_PRIMASK(primask);
+
+  lastPollUs = getCurrentMicros();
+  lastBusy = (state != HAL_SD_CARD_TRANSFER);
+  return state;
+}
+
+uint8_t __real_BSP_SD_GetCardState(void);
+
+uint8_t __wrap_BSP_SD_GetCardState(void)
+{
+  if (sdHandle == NULL) {
+    return __real_BSP_SD_GetCardState();
+  }
+  /* SD_TRANSFER_OK / SD_TRANSFER_BUSY in STM32SD's bsp_sd.c */
+  return (cardState() == HAL_SD_CARD_TRANSFER) ? 0U : 1U;
+}
+
 /* The card is busy for a while after each write; wait until it takes data. */
 static uint8_t waitCardReady(uint32_t start, uint32_t timeout)
 {
-  while (HAL_SD_GetCardState(sdHandle) != HAL_SD_CARD_TRANSFER) {
+  while (cardState() != HAL_SD_CARD_TRANSFER) {
     if ((HAL_GetTick() - start) >= timeout) {
       return SKIPPER_SD_ERROR;
     }
