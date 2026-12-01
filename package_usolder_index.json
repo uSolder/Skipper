@@ -126,6 +126,31 @@
               "version": "0.12.0-cubeide-r7"
             }
           ]
+        },
+        {
+          "name": "uSolder STM32 Boards",
+          "architecture": "stm32",
+          "version": "0.1.0-beta.6",
+          "category": "Contributed",
+          "url": "https://github.com/uSolder/Skipper/releases/download/stm32duino-v0.1.0-beta.6/Skipper-STM32duino-0.1.0-beta.6.tar.bz2",
+          "archiveFileName": "Skipper-STM32duino-0.1.0-beta.6.tar.bz2",
+          "checksum": "SHA-256:fa2dd8bdbf410632595fb35886375efa97e6dadd8e60083e085b3fd78eb4d0b9",
+          "size": "27135",
+          "help": {
+            "online": "https://github.com/uSolder/Skipper/tree/main/Software/STM32duino"
+          },
+          "boards": [
+            {
+              "name": "uSolder Skipper"
+            }
+          ],
+          "toolsDependencies": [
+            {
+              "packager": "usolder",
+              "name": "openocd-st",
+              "version": "0.12.0-cubeide-r7"
+            }
+          ]
         }
       ],
       "tools": [
