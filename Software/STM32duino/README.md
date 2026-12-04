@@ -166,7 +166,7 @@ switch for user input.
 | SYSCLK, HCLK, PCLK1-3 | PLL1P | 250 MHz |
 | SDMMC1, SPI1-3 | PLL1Q | 50 MHz |
 | FDCAN | PLL2Q | 80 MHz |
-| ADC/DAC | PLL2R | 60 MHz |
+| ADC, DAC | HCLK (ADC at HCLK/4) | 250 MHz (62.5 MHz) |
 | USB | PLL3Q | 48 MHz (crystal accurate) |
 | RNG | HSI48 | 48 MHz |
 
