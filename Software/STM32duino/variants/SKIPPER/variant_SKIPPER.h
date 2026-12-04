@@ -105,10 +105,10 @@
 #define PA7                     PIN_A13 // D61, H8P6
 #define PA6                     PIN_A14 // D62, H8P7
 #define PA5                     PIN_A15 // D63, H8P8
-// I2C1 (J12, combined header J16; also the TUSB320 USB-C controller)
+// I2C1 (J12, combined header J16)
 #define PB8                     64      // I2C1_SCL, 1.5k pull-up
 #define PB9                     65      // I2C1_SDA, 1.5k pull-up
-// I2C2 (J13, combined header J17)
+// I2C2 (J13, combined header J17; also the TUSB320 USB-C controller)
 #define PF1                     66      // I2C2_SCL, 1.5k pull-up
 #define PF0                     67      // I2C2_SDA, 1.5k pull-up
 // SPI1 (J7, combined header J16)
@@ -252,7 +252,7 @@
 #define BUCK_DETECT             PF13    // HIGH when the 5V buck (bus power) is up
 #define USB_DRP_FAULT           PF14    // LOW on USB host power switch fault
 #define USB_DRP_INT             PF15    // LOW when the TUSB320 signals an event
-#define TUSB320_I2C_ADDRESS     0x47    // on I2C1 ('Wire')
+#define TUSB320_I2C_ADDRESS     0x47    // on I2C2 (PF0/PF1)
 
 // CAN (FDCAN1, TCAN1044V transceiver, standby tied low)
 #define PIN_CAN_TX              PD1
