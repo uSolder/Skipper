@@ -182,8 +182,11 @@ extern "C" {
   * HSE 8 MHz crystal:
   *   PLL1: /4 x250 = 500 MHz VCO -> P/2 = 250 MHz SYSCLK, Q/10 = 50 MHz
   *         (SDMMC1, SPI1-3)
-  *   PLL2: /4 x240 = 480 MHz VCO -> Q/6 = 80 MHz FDCAN, R/8 = 60 MHz ADC/DAC
+  *   PLL2: /4 x240 = 480 MHz VCO -> Q/6 = 80 MHz FDCAN
   *   PLL3: /4 x192 = 384 MHz VCO -> Q/8 = 48 MHz USB
+  * ADC/DAC kernel clock: HCLK. Errata ES0621 2.2.16: the DAC output voltage is
+  * wrong with any other kernel clock (checked on a board: with PLL2R the DAC pin
+  * stuck or lagged on most writes). The ADC runs synchronously at HCLK/4.
   * HSI48 stays on for the RNG.
   */
 WEAK void SystemClock_Config(void)
@@ -251,7 +254,7 @@ WEAK void SystemClock_Config(void)
   PeriphClkInitStruct.PLL2.PLL2RGE = RCC_PLL2_VCIRANGE_1;
   PeriphClkInitStruct.PLL2.PLL2VCOSEL = RCC_PLL2_VCORANGE_WIDE;
   PeriphClkInitStruct.PLL2.PLL2FRACN = 0;
-  PeriphClkInitStruct.PLL2.PLL2ClockOut = RCC_PLL2_DIVQ | RCC_PLL2_DIVR;
+  PeriphClkInitStruct.PLL2.PLL2ClockOut = RCC_PLL2_DIVQ;
   PeriphClkInitStruct.PLL3.PLL3Source = RCC_PLL3_SOURCE_HSE;
   PeriphClkInitStruct.PLL3.PLL3M = 4;
   PeriphClkInitStruct.PLL3.PLL3N = 192;
@@ -263,7 +266,7 @@ WEAK void SystemClock_Config(void)
   PeriphClkInitStruct.PLL3.PLL3FRACN = 0;
   PeriphClkInitStruct.PLL3.PLL3ClockOut = RCC_PLL3_DIVQ;
   PeriphClkInitStruct.Sdmmc1ClockSelection = RCC_SDMMC1CLKSOURCE_PLL1Q;
-  PeriphClkInitStruct.AdcDacClockSelection = RCC_ADCDACCLKSOURCE_PLL2R;
+  PeriphClkInitStruct.AdcDacClockSelection = RCC_ADCDACCLKSOURCE_HCLK;
   PeriphClkInitStruct.FdcanClockSelection = RCC_FDCANCLKSOURCE_PLL2Q;
   PeriphClkInitStruct.UsbClockSelection = RCC_USBCLKSOURCE_PLL3Q;
   PeriphClkInitStruct.Spi1ClockSelection = RCC_SPI1CLKSOURCE_PLL1Q;
