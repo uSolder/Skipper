@@ -137,7 +137,7 @@ PD13 (H6P3) also drives the red user LED, `LED_BUILTIN`.
 | 5V buck (bus power) running | PF13 | `BUCK_DETECT` |
 | USB-C host power fault (low) | PF14 | `USB_DRP_FAULT` |
 | TUSB320 interrupt (low) | PF15 | `USB_DRP_INT` |
-| TUSB320 USB-C controller | I2C1, address 0x47 | `TUSB320_I2C_ADDRESS` |
+| TUSB320 USB-C controller | I2C2, address 0x47 | `TUSB320_I2C_ADDRESS` |
 | USB FS (USB-C DRP) | DM PA11, DP PA12 | |
 | SWD to DAPLink | SWDIO PA13, SWCLK PA14, SWO PB3 | |
 | MCO1 (TP1) | PA8 | |
