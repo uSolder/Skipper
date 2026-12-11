@@ -212,6 +212,9 @@ typedef struct {
 
 typedef struct sb_node sb_node_t;
 
+/* A timer callback: the bus time (ns) it was set for, and its arg. */
+typedef void (*sb_timer_fn)(uint64_t bus_ns, void *arg);
+
 /* What the stack needs from the hardware. Only send and millis are required. */
 typedef struct {
   void *context;
@@ -418,7 +421,8 @@ struct sb_node {
     volatile uint8_t state;    /* free, claimed, requested, active, cancel */
     bool started;              /* has run at least once */
     uint64_t next, period;     /* bus ns; period 0: once */
-    void (*callback)(void);
+    sb_timer_fn callback;
+    void *arg;
   } timers[SB_MAX_TIMERS];
   bool alarm_running;
   volatile bool time_stepped;  /* bus time jumped: repeating timers catch up */
@@ -487,11 +491,11 @@ void sb_transmitted(sb_node_t *node, uint32_t stamp);
 
 /* Call a function at a bus time, or every period from a first time (a
  * first time already past carries on from the next one in step with it).
- * The callback runs in the alarm interrupt. Returns a timer number for
- * sb_timer_cancel(), or -1 if all SB_MAX_TIMERS are in use or the port has
- * no alarm. */
-int sb_timer_at(sb_node_t *node, uint64_t bus_ns, void (*callback)(void));
-int sb_timer_every(sb_node_t *node, uint64_t period_ns, uint64_t first_ns, void (*callback)(void));
+ * The callback runs in the alarm interrupt and gets the bus time it was
+ * set for, and arg. Returns a timer number for sb_timer_cancel(), or -1 if
+ * all SB_MAX_TIMERS are in use or the port has no alarm. */
+int sb_timer_at(sb_node_t *node, uint64_t bus_ns, sb_timer_fn callback, void *arg);
+int sb_timer_every(sb_node_t *node, uint64_t period_ns, uint64_t first_ns, sb_timer_fn callback, void *arg);
 void sb_timer_cancel(sb_node_t *node, int timer);
 /* From the port's alarm interrupt. */
 void sb_alarm(sb_node_t *node);

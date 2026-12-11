@@ -981,19 +981,23 @@ static void test_bus_time(void)
 static uint64_t fire_true[3][FIRES], fire_bus[3][FIRES];
 static int fires[3];
 static sb_node_t *timer_nodes[3];
-static void fired(int k)
+static uint64_t fire_set[3][FIRES];
+static void fired(int k, uint64_t set)
 {
   if (fires[k] < FIRES) {
+    fire_set[k][fires[k]] = set;
     fire_true[k][fires[k]] = true_ns;
     fire_bus[k][fires[k]] = sb_time_ns(timer_nodes[k]);
   }
   fires[k]++;
 }
-static void fired0(void) { fired(0); }
-static void fired1(void) { fired(1); }
-static void fired2(void) { fired(2); }
+static void fired0(uint64_t t, void *arg) { (void)arg; fired(0, t); }
+static void fired1(uint64_t t, void *arg) { (void)arg; fired(1, t); }
+static void fired2(uint64_t t, void *arg) { (void)arg; fired(2, t); }
 static int once_count;
-static void once(void) { once_count++; }
+static uint64_t once_time;
+static void *once_arg;
+static void once(uint64_t t, void *arg) { once_count++; once_time = t; once_arg = arg; }
 
 static void test_timers(void)
 {
@@ -1018,13 +1022,20 @@ static void test_timers(void)
   true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;
   uint64_t first = (sb_time_ns(mgr) / 1000000u + 10u) * 1000000u + 123456u;
   memset(fires, 0, sizeof(fires));
-  int t0 = sb_timer_every(mgr, 1000000u, first, fired0);
-  int t1 = sb_timer_every(a, 1000000u, first, fired1);
-  int t2 = sb_timer_every(b, 1000000u, first, fired2);
+  int t0 = sb_timer_every(mgr, 1000000u, first, fired0, NULL);
+  int t1 = sb_timer_every(a, 1000000u, first, fired1, NULL);
+  int t2 = sb_timer_every(b, 1000000u, first, fired2, NULL);
   CHECK(t0 >= 0 && t1 >= 0 && t2 >= 0);
   run(110);
   CHECK(fires[0] >= 99 && fires[0] <= 101 && fires[1] == fires[0] && fires[2] == fires[0]);
   CHECK(fire_bus[0][0] >= first && fire_bus[0][0] - first < 20);   /* the first one lands on it */
+  bool on_grid = true;   /* each call gets the time it was set for */
+  for (int i = 0; i < fires[0] && i < FIRES; i++) {
+    for (int k = 0; k < 3; k++) {
+      on_grid = on_grid && fire_set[k][i] == first + (uint64_t)i * 1000000u;
+    }
+  }
+  CHECK(on_grid);
   int64_t worst = 0, late = 0;
   for (int i = 0; i < fires[0] && i < FIRES; i++) {
     for (int k = 1; k < 3; k++) {
@@ -1049,7 +1060,7 @@ static void test_timers(void)
   CHECK(fires[1] == count);
 
   /* A first time long past: carries on in step with it. */
-  int t3 = sb_timer_every(a, 1000000u, first - 2000000000ULL, fired1);
+  int t3 = sb_timer_every(a, 1000000u, first - 2000000000ULL, fired1, NULL);
   CHECK(t3 >= 0);
   count = fires[1];
   run(20);
@@ -1062,11 +1073,12 @@ static void test_timers(void)
   /* Once, in the past: straight away. In the future: once. */
   once_count = 0;
   true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;
-  CHECK(sb_timer_at(b, sb_time_ns(b) - 1000u, once) >= 0);
+  uint64_t past = sb_time_ns(b) - 1000u;
+  CHECK(sb_timer_at(b, past, once, &once_count) >= 0);
   run(1);
-  CHECK(once_count == 1);
+  CHECK(once_count == 1 && once_time == past && once_arg == &once_count);
   true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;
-  CHECK(sb_timer_at(b, sb_time_ns(b) + 250000000ULL, once) >= 0);   /* beyond one alarm period */
+  CHECK(sb_timer_at(b, sb_time_ns(b) + 250000000ULL, once, NULL) >= 0);   /* beyond one alarm period */
   run(240);
   CHECK(once_count == 1);
   run(20);
@@ -1076,12 +1088,12 @@ static void test_timers(void)
   for (int i = 0; i < SB_MAX_TIMERS; i++) sb_timer_cancel(mgr, i);
   run(2);
   int ids = 0;
-  while (sb_timer_at(mgr, sb_time_ns(mgr) + 1000000000ULL, once) >= 0) ids++;
+  while (sb_timer_at(mgr, sb_time_ns(mgr) + 1000000000ULL, once, NULL) >= 0) ids++;
   CHECK(ids == SB_MAX_TIMERS);
 
   /* No alarm in the port. */
   sb_node_t *plain = add_node(1, 0xC);
-  CHECK(sb_timer_at(plain, 0, once) == -1);
+  CHECK(sb_timer_at(plain, 0, once, NULL) == -1);
   stamp_jitter_ns = 0;
 }
 
