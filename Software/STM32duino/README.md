@@ -183,6 +183,8 @@ Under *File > Examples > Skipper*, using plain Arduino functions:
 * **SDCard**: logs a line to the microSD card every second; read, delete or
   pause the log from the Serial Monitor. Needs the STM32duino STM32SD library.
 * **SerialPorts**: connects UART header 1 to the Serial Monitor.
+* **BusSync**: Skippers on the Skipper bus blink their LEDs together. Turn
+  on DIP switch 0 on one board to make it the bus manager.
 
 ## The Skipper bus: SkipperBus and SkipperBusCore
 
@@ -251,8 +253,8 @@ Bus.begin();                        // node ID from the manager
 * The core (`src/core`) is plain C with no HAL, and builds bare-metal for
   module firmware; `src/port` has the STM32H5 driver.
 
-Example: *SkipperBusCore* **BusNode**. Load it on every board and set
-`manager = true` on one of them; the LEDs then blink together.
+Example: *Skipper* **BusSync**. Load it on every board and turn on DIP
+switch 0 on one of them; the LEDs then blink together.
 
 The protocol details (CAN IDs, USDO, EMCY and LSS layouts, what the manager
 does at start) are in
