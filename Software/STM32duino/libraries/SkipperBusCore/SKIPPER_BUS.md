@@ -103,8 +103,12 @@ moment in its own time on 481h:
 
 | Byte | |
 |---|---|
-| 0-3 | Bus time in µs (1013h) |
+| 0-3 | Bus time in µs, low 32 bits (1013h) |
 | 4-5 | ns past that µs, 0-999 |
+| 6-7 | Bus time in µs, bits 32-47 |
+
+With all 48 bits every node has the same full time, so it never wraps
+between boards (2^48 µs is about 9 years).
 
 Every other node notes the moment the SYNC arrived, on its own clock. When
 the time follows, it compares the two. The first time it simply takes the
@@ -128,7 +132,31 @@ without a jump. A manager whose time is more than 1 ms away (one that
 restarted, say) is taken over straight away, and that is a jump.
 
 For CANopen tools this is the usual SYNC, and the time is 1013h in a PDO on
-481h. Bytes 4-5 are extra.
+481h. Bytes 4-7 are extra.
+
+### Timers at bus times
+
+A node can run code at a bus time, or every period from a start time.
+Every board that asks for the same times runs at the same moment. A Skipper
+uses TIM5 as its clock: the alarm is a compare on that timer, set from the
+bus time, so it doesn't wait for the main loop. The timer interrupt sits
+just below the CAN interrupt.
+
+The alarm goes off 2 µs early (`SB_TIMER_LEAD_NS`). The interrupt then
+waits on the timer count for the exact tick and calls the callback. A
+callback starts about 0.3 µs after its bus time, and the delay varies by
+only a few ns from one call to the next. If a CAN interrupt lands at that
+moment, the callback can start up to about 0.3 µs later.
+
+```cpp
+Bus.at(5000000, flash);             // once, at bus time 5 s
+Bus.every(1000, 5145134, sample);   // every 1 ms, the first at 5145134 µs
+Bus.every(500000, 0, blink);        // every half second, on whole half seconds
+```
+
+A start time already past is fine: the timer starts on the next time in
+step with it. If bus time jumps (a new manager), timers stay in step with
+the new bus time.
 
 ## Object dictionary
 
