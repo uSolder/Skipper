@@ -76,6 +76,12 @@ static uint8_t builtin(sb_node_t *n, uint16_t index, uint8_t sub, bool write, ui
     v = n->device_type; s = 4;
   } else if (index == 0x1001 && sub == 0) {
     v = n->error_register; s = 1;
+  } else if (index == 0x1005 && sub == 0) {
+    v = SB_COB_SYNC | (n->time.producer ? 0x40000000UL : 0); s = 4; writable = true;
+  } else if (index == 0x1006 && sub == 0) {
+    v = n->time.period_us; s = 4; writable = true;
+  } else if (index == 0x1013 && sub == 0) {
+    v = sb_time_micros(n); s = 4;
   } else if (index == 0x1010 || index == 0x1011) {
     if (sub == 0) {
       v = 1; s = 1;
@@ -113,7 +119,8 @@ static uint8_t builtin(sb_node_t *n, uint16_t index, uint8_t sub, bool write, ui
       return SB_ABORT_NO_SUBINDEX;
     }
   } else if (index < 0x2000) {
-    return (index == 0x1000 || index == 0x1001 || index == 0x1017) ? SB_ABORT_NO_SUBINDEX : SB_ABORT_NO_OBJECT;
+    return (index == 0x1000 || index == 0x1001 || index == 0x1005 || index == 0x1006 || index == 0x1013
+            || index == 0x1017) ? SB_ABORT_NO_SUBINDEX : SB_ABORT_NO_OBJECT;
   } else {
     return SB_ABORT_NO_OBJECT;
   }
@@ -141,6 +148,17 @@ static uint8_t builtin(sb_node_t *n, uint16_t index, uint8_t sub, bool write, ui
   }
   if (index == 0x1017) {
     n->heartbeat_ms = (uint16_t)v;
+    return SB_ABORT_NONE;
+  }
+  if (index == 0x1005) {
+    /* Only the SYNC ID 80h; bit 30 makes this node the time producer. */
+    if ((v & ~0x40000000UL) != SB_COB_SYNC) return SB_ABORT_VALUE;
+    sb_time_producer(n, (v & 0x40000000UL) != 0);
+    return SB_ABORT_NONE;
+  }
+  if (index == 0x1006) {
+    if (v != 0 && v < 1000) return SB_ABORT_VALUE;   /* whole ms */
+    n->time.period_us = v;
     return SB_ABORT_NONE;
   }
   if (!p->used) {

@@ -1,12 +1,14 @@
-// Sends the DIP switch and a counter every 100 ms. There's no CAN code in
-// loop(): CAN.broadcast() sends the current value of `status` by itself.
-// Run CANListen on the other Skipper.
+// Blinks the LED and sends it, the DIP switch and a counter every 10 ms.
+// There's no CAN code in loop(): CAN.broadcast() sends the current value
+// of `status` by itself. CANListen on the other Skipper copies the LED, so
+// the two blink together.
 
 #include <SkipperCAN.h>
 
 struct Status {
   byte dip;
   byte counter;
+  byte led;
 };
 
 volatile Status status;
@@ -14,12 +16,13 @@ volatile Status status;
 const int dipPins[] = { DIP0, DIP1, DIP2, DIP3, DIP4, DIP5 };
 
 void setup() {
+  pinMode(LED_BUILTIN, OUTPUT);
   for (int i = 0; i < 6; i++) {
     pinMode(dipPins[i], INPUT);
   }
 
   CAN.begin(500000);
-  CAN.broadcast(0x200, status, 100);  // send status every 100 ms
+  CAN.broadcast(0x200, status, 10);  // send status every 10 ms
 }
 
 void loop() {
@@ -32,5 +35,7 @@ void loop() {
 
   status.dip = dip;
   status.counter++;
-  delay(100);
+  status.led = (millis() / 500) % 2;   // on for half a second, off for half
+  digitalWrite(LED_BUILTIN, status.led);
+  delay(10);
 }

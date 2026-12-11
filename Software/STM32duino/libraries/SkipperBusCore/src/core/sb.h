@@ -61,6 +61,7 @@ extern "C" {
 #define SB_HEARTBEAT_TIMEOUT_MS 250           /* a node is lost after this long without one */
 #define SB_USDO_TIMEOUT_MS      100           /* per request */
 #define SB_LSS_TIMEOUT_MS       10            /* per LSS request */
+#define SB_SYNC_PERIOD_US       100000UL      /* SYNC period of a time producer (1006h default) */
 #define SB_MANAGER_ID           1
 #define SB_UNCONFIGURED         0xFF
 #define SB_ALL_NODES            0
@@ -71,6 +72,7 @@ extern "C" {
 #define SB_COB_SYNC         0x080
 #define SB_COB_EMCY         0x080   /* + node ID */
 #define SB_COB_TIME         0x100
+#define SB_COB_BUS_TIME     (0x480 + SB_MANAGER_ID)        /* bus time after each SYNC */
 #define SB_COB_TPDO(n)      (0x180 + 0x100 * ((n) - 1))   /* + node ID, n = 1..4 */
 #define SB_COB_RPDO(n)      (0x200 + 0x100 * ((n) - 1))   /* + node ID, n = 1..4 */
 #define SB_COB_USDO_SERVER  0x580   /* + server node ID: responses */
@@ -166,6 +168,13 @@ extern "C" {
 #define SB_EMCY_HEARTBEAT_NODE(id) (0x8F00 + (id))   /* heartbeat lost from node id */
 #define SB_EMCY_DEVICE_SPECIFIC  0xFF00
 
+/* Bus time: the delay from the producer's SYNC sent stamp to a receiver's
+ * SYNC received stamp, in ns. Depends on the hardware; added to every
+ * time a node receives. */
+#ifndef SB_TIME_RX_OFFSET_NS
+#define SB_TIME_RX_OFFSET_NS 0
+#endif
+
 /* PDO transmission types (1400h/1800h sub 2). Only event driven ones so far. */
 #define SB_PDO_EVENT             0xFE
 #define SB_PDO_EVENT_PROFILE     0xFF
@@ -176,8 +185,14 @@ typedef struct {
   uint32_t id;
   uint8_t length;     /* 0..64; frames go out padded to the next CAN FD size */
   uint8_t extended;   /* 29-bit ID */
+  uint8_t flags;      /* SB_FRAME_STAMP */
   uint8_t data[64];
+  uint32_t stamp;     /* received: port ticks when it arrived (with SB_FRAME_STAMP) */
 } sb_frame_t;
+
+/* Received: stamp is valid. Sent: the port calls sb_transmitted() with the
+ * ticks when this frame has left. */
+#define SB_FRAME_STAMP 0x01
 
 typedef struct sb_node sb_node_t;
 
@@ -187,6 +202,10 @@ typedef struct {
   /* Queue a frame for sending. Return false if the controller is full. */
   bool (*send)(void *context, const sb_frame_t *frame);
   uint32_t (*millis)(void *context);
+  /* A fast free-running counter for bus time, and its rate. Without it bus
+   * time uses millis. */
+  uint32_t (*ticks)(void *context);
+  uint32_t ticks_hz;
   /* Settings storage (node ID, heartbeat, PDO IDs). */
   bool (*save)(void *context, const void *data, uint16_t length);
   bool (*load)(void *context, void *data, uint16_t length);
@@ -344,6 +363,31 @@ struct sb_node {
     uint8_t data[8];
   } lss_reply;
 
+  /* Bus time. Local ticks extended to 64 bits, mapped to bus time in ns:
+   * bus = ref_bus + (local - ref_local) * rate, rate in ns per tick << 32. */
+  struct {
+    uint32_t hz;
+    uint32_t low;
+    uint64_t local;
+    uint64_t ref_local, ref_bus;
+    uint64_t rate, rate_nominal;
+    int64_t freq;              /* rate correction, 2^-32 */
+    bool producer;
+    uint32_t period_us;        /* 1006h */
+    uint32_t cob;              /* bus time messages */
+    int32_t rx_offset_ns;
+    uint32_t sync_last;        /* producer: ms of the last SYNC */
+    volatile uint32_t tx_stamp;
+    volatile uint8_t tx_pending;
+    uint8_t rx_pending;        /* consumer: a SYNC waits for its time */
+    uint32_t rx_stamp, rx_ms;
+    bool synced, have_previous;
+    uint64_t previous_local, previous_bus;
+    uint32_t last_ms;
+    int32_t error_ns;          /* last measured, before correction */
+    uint32_t steps;            /* hard sets */
+  } time;
+
   /* Callbacks, all called from sb_process(). */
   void (*on_state)(sb_node_t *node, uint8_t state);                 /* own NMT state */
   void (*on_remote_state)(sb_node_t *node, uint8_t id, uint8_t state);
@@ -385,6 +429,26 @@ bool sb_emcy(sb_node_t *node, uint16_t code, uint32_t info);
 bool sb_emcy_clear(sb_node_t *node, uint32_t info);
 bool sb_save(sb_node_t *node);
 bool sb_send(sb_node_t *node, const sb_frame_t *frame);      /* raw CAN: user IDs only */
+
+/* ---- Bus time ------------------------------------------------------------ */
+/*
+ * One node (the manager) produces: SYNC every 1006h, then its time of that
+ * SYNC. Every other node follows. Before the first SYNC a node counts its
+ * own clock.
+ */
+void sb_time_producer(sb_node_t *node, bool on);
+uint64_t sb_time_ns(sb_node_t *node);
+uint32_t sb_time_micros(sb_node_t *node);
+/* Bus time of a port tick stamp from the last second or so. */
+uint64_t sb_time_at(sb_node_t *node, uint32_t stamp);
+/* ms since the last bus time from the producer; UINT32_MAX if none yet,
+ * 0 on the producer. Without a producer the time keeps counting at the
+ * rate it learnt, and drifts slowly. */
+uint32_t sb_time_since_sync(sb_node_t *node);
+/* The producer, or bus time from it in the last few SYNC periods. */
+bool sb_time_synced(sb_node_t *node);
+/* From the port's interrupt: a frame sent with SB_FRAME_STAMP has left. */
+void sb_transmitted(sb_node_t *node, uint32_t stamp);
 
 /* ---- Manager ------------------------------------------------------------- */
 

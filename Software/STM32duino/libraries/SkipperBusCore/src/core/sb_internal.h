@@ -34,5 +34,9 @@ void sb_usdo_client_receive(sb_node_t *n, const sb_frame_t *f);
 void sb_usdo_poll(sb_node_t *n);
 void sb_lss_slave_receive(sb_node_t *n, const sb_frame_t *f);
 void sb_lss_manager_receive(sb_node_t *n, const sb_frame_t *f);
+void sb_time_init(sb_node_t *n);
+void sb_time_poll(sb_node_t *n);
+void sb_time_sync_receive(sb_node_t *n, const sb_frame_t *f);
+void sb_time_receive(sb_node_t *n, const sb_frame_t *f);
 
 #endif

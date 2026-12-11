@@ -21,6 +21,10 @@ typedef struct {
   uint8_t flash[sizeof(sb_store_t)];
   bool has_flash;
   int saves;
+  /* Bus time: this node's clock runs at hz * (1 + ppm / 1e6) from offset. */
+  bool clock;
+  double ppm;
+  uint32_t offset;
 } sim_t;
 
 static sim_t sims[MAX_NODES];
@@ -30,6 +34,9 @@ static sb_frame_t bus[512];
 static int bus_from[512];
 static int bus_count;
 static long bus_total;
+static uint64_t true_ns;     /* the real time, for the simulated clocks */
+static int32_t stamp_jitter_ns;
+#define SIM_HZ 100000000UL   /* 10 ns ticks */
 static int failures, checks;
 
 #define CHECK(cond)                                                                    \
@@ -79,6 +86,17 @@ static bool sim_send(void *ctx, const sb_frame_t *f)
   return true;
 }
 
+static uint32_t ticks_at(const sim_t *s, uint64_t ns)
+{
+  double ticks = (double)ns * (SIM_HZ / 1e9) * (1.0 + s->ppm / 1e6);
+  return s->offset + (uint32_t)(uint64_t)ticks;
+}
+
+static uint32_t sim_ticks(void *ctx)
+{
+  return ticks_at(ctx, true_ns);
+}
+
 static uint32_t sim_millis(void *ctx)
 {
   (void)ctx;
@@ -113,12 +131,26 @@ static void step(void)
   memcpy(from, bus_from, sizeof(int) * count);
   bus_count = 0;
   for (int i = 0; i < count; i++) {
+    /* Frames go out one after another early in the millisecond. */
+    uint64_t at = (uint64_t)now_ms * 1000000u + 100000u + (uint64_t)i * 20000u + (uint64_t)(rand() % 1000);
+    true_ns = at;
+    sb_frame_t f = frames[i];
+    if ((f.flags & SB_FRAME_STAMP) && sims[from[i]].clock) {
+      sb_transmitted(&sims[from[i]].node, ticks_at(&sims[from[i]], at));
+    }
     for (int k = 0; k < sim_count; k++) {
       if (k != from[i] && sims[k].on_bus) {
-        sb_receive(&sims[k].node, &frames[i]);
+        f.flags = 0;
+        if (sims[k].clock) {
+          int32_t jitter = stamp_jitter_ns ? rand() % (2 * stamp_jitter_ns + 1) - stamp_jitter_ns : 0;
+          f.flags = SB_FRAME_STAMP;
+          f.stamp = ticks_at(&sims[k], (uint64_t)((int64_t)at + jitter));
+        }
+        sb_receive(&sims[k].node, &f);
       }
     }
   }
+  true_ns = (uint64_t)now_ms * 1000000u + 900000u;
   for (int k = 0; k < sim_count; k++) {
     if (sims[k].on_bus) {
       sb_process(&sims[k].node);
@@ -739,6 +771,131 @@ static void test_collision(void)
   CHECK(emcy_count == count);   /* once per node, until reset */
 }
 
+/* Bus time of node b minus node a, at one moment. */
+static int64_t time_apart(sb_node_t *a, sb_node_t *b)
+{
+  true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;   /* after the last step, before the next */
+  uint64_t ta = sb_time_ns(a);
+  uint64_t tb = sb_time_ns(b);
+  return (int64_t)(tb - ta);
+}
+
+static sb_node_t *add_clock(uint32_t serial, double ppm, uint32_t offset)
+{
+  sb_node_t *n = add_node(1, serial);
+  sim_t *s = &sims[sim_count - 1];
+  s->clock = true;
+  s->ppm = ppm;
+  s->offset = offset;
+  n->port.ticks = sim_ticks;
+  n->port.ticks_hz = SIM_HZ;
+  return n;
+}
+
+static void test_bus_time(void)
+{
+  printf("Bus time\n");
+  reset_sim();
+  srand(1);
+  stamp_jitter_ns = 0;
+  now_ms = 5000;
+  sb_node_t *mgr = add_clock(0x1111, 0, 0x12345678);
+  sb_node_t *fast = add_clock(0xA, 40, 0xF0000000);   /* wraps soon */
+  sb_node_t *slow = add_clock(0xB, -25, 7);
+  sb_start(mgr, 1);
+  sb_start(fast, 2);
+  sb_start(slow, 3);
+  CHECK(!sb_time_synced(fast) && sb_time_since_sync(fast) == UINT32_MAX);
+  sb_time_producer(mgr, true);
+
+  run(5);
+  CHECK(sent(SB_COB_SYNC, -1) != NULL && sent(SB_COB_SYNC, -1)->length == 0);
+  const sb_frame_t *t = sent(SB_COB_BUS_TIME, -1);
+  CHECK(t != NULL && t->length == 6);
+  CHECK(sb_time_synced(fast) && sb_time_synced(slow));
+  CHECK(fast->time.steps == 1);
+  CHECK(sb_time_since_sync(mgr) == 0);
+  int64_t first = time_apart(mgr, fast);
+  CHECK(first > -2000 && first < 2000);   /* 40 ppm over the few ms since the SYNC */
+
+  run(3000);
+  int64_t worst = 0;
+  for (int i = 0; i < 50; i++) {
+    run(37);
+    int64_t d1 = time_apart(mgr, fast), d2 = time_apart(mgr, slow);
+    if (d1 < 0) d1 = -d1;
+    if (d2 < 0) d2 = -d2;
+    if (d1 > worst) worst = d1;
+    if (d2 > worst) worst = d2;
+  }
+  printf("  worst %lld ns apart, no jitter\n",(long long)worst);
+  CHECK(worst < 50);
+  CHECK(fast->time.steps == 1 && slow->time.steps == 1);
+  CHECK(fast->time.freq < 0 && slow->time.freq > 0);   /* slowed down, sped up */
+
+  /* Stamps 100 ns either way. */
+  stamp_jitter_ns = 100;
+  run(2000);
+  worst = 0;
+  for (int i = 0; i < 100; i++) {
+    run(41);
+    int64_t d = time_apart(mgr, fast);
+    if (d < 0) d = -d;
+    if (d > worst) worst = d;
+  }
+  printf("  worst %lld ns apart, 100 ns jitter\n",(long long)worst);
+  CHECK(worst < 300);
+  stamp_jitter_ns = 0;
+
+  /* The micros the sketches use. */
+  true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;   /* after the last step, before the next */
+  uint32_t a = sb_time_micros(mgr), b = sb_time_micros(fast);
+  CHECK((int32_t)(a - b) >= -1 && (int32_t)(a - b) <= 1);
+
+  /* Objects: 1005h, 1006h, 1013h. */
+  uint32_t value = 0, length = 0;
+  CHECK(sb_read(fast, 1, 0x1005, 0, &value, 4, &length) == SB_ABORT_NONE && value == 0x40000080UL);
+  CHECK(sb_read(mgr, 2, 0x1005, 0, &value, 4, &length) == SB_ABORT_NONE && value == 0x80);
+  CHECK(sb_read(mgr, 2, 0x1006, 0, &value, 4, &length) == SB_ABORT_NONE && value == SB_SYNC_PERIOD_US);
+  CHECK(sb_read(mgr, 2, 0x1013, 0, &value, 4, &length) == SB_ABORT_NONE);
+  value = 0x81;
+  CHECK(sb_write(mgr, 2, 0x1005, 0, &value, 4, SB_TYPE_UNSIGNED32) == SB_ABORT_VALUE);
+  value = 500;
+  CHECK(sb_write(mgr, 2, 0x1006, 0, &value, 4, SB_TYPE_UNSIGNED32) == SB_ABORT_VALUE);
+  value = 20000;
+  CHECK(sb_write(fast, 1, 0x1006, 0, &value, 4, SB_TYPE_UNSIGNED32) == SB_ABORT_NONE);
+  long syncs = 0;
+  long before = log_count;
+  run(200);
+  for (long i = before; i < log_count; i++) {
+    if (log_frames[i % LOG_SIZE].id == SB_COB_SYNC) syncs++;
+  }
+  CHECK(syncs >= 9 && syncs <= 11);
+
+  CHECK(sb_time_synced(mgr) && sb_time_since_sync(mgr) == 0);
+  CHECK(sb_time_since_sync(fast) < 150);
+
+  /* Producer gone: the others keep their time but are no longer synced. */
+  sb_time_producer(mgr, false);
+  true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;
+  uint64_t was = sb_time_ns(fast);
+  run(500);
+  CHECK(!sb_time_synced(fast));
+  CHECK(sb_time_since_sync(fast) >= 500);
+  true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;
+  int64_t gone = (int64_t)(sb_time_ns(fast) - was);
+  CHECK(gone > 499990000LL && gone < 500010000LL);   /* kept counting */
+  int64_t d = time_apart(mgr, fast);
+  CHECK(d > -2000 && d < 2000);   /* still close: the rate was learnt */
+
+  /* A big jump (another producer): step. */
+  sims[0].offset += 500000000u;   /* 5 s at 100 MHz */
+  sb_time_producer(mgr, true);
+  run(300);
+  CHECK(fast->time.steps == 2);
+  CHECK(sb_time_synced(fast));
+}
+
 int main(void)
 {
   test_basic();
@@ -750,6 +907,7 @@ int main(void)
   test_usdo_other_client();
   test_pdo_settings();
   test_collision();
+  test_bus_time();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

@@ -39,6 +39,7 @@ void sb_init(sb_node_t *n, const sb_port_t *port)
   n->node_id = SB_UNCONFIGURED;
   n->pending_id = SB_UNCONFIGURED;
   n->state = SB_STATE_UNCONFIGURED;
+  sb_time_init(n);
 #if SB_HEARTBEAT_WATCH
   for (int i = 0; i < 128; i++) {
     n->remote_state[i] = SB_STATE_OFFLINE;
@@ -604,6 +605,14 @@ static void dispatch(sb_node_t *n, const sb_frame_t *f)
     sb_lss_manager_receive(n, f);
     return;
   }
+  /* Bus time works with or without a node ID. */
+  if (id == SB_COB_SYNC) {
+    sb_time_sync_receive(n, f);
+    return;
+  }
+  if (id == n->time.cob) {
+    sb_time_receive(n, f);   /* and on: a PDO may use it too */
+  }
   if (!valid_id(n->node_id)) {
     /* Unconfigured: only LSS, and raw CAN for the application. */
     if (user_id(f) && n->on_frame) {
@@ -730,6 +739,7 @@ void sb_process(sb_node_t *n)
   }
 #endif
 
+  sb_time_poll(n);
   sb_usdo_poll(n);
   flush(n);
 }

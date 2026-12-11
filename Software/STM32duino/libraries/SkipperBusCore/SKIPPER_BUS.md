@@ -21,10 +21,11 @@ The protocol only uses 11-bit IDs.
 | ID | Use |
 |---|---|
 | 000h | NMT |
-| 080h | SYNC (not yet) |
+| 080h | SYNC, from the manager |
 | 081h-0FFh | EMCY, 080h + node ID |
 | 100h | TIME (not yet) |
 | 181h-1FFh, 281h..., 381h..., 481h... | TPDO 1-4, + node ID |
+| 481h | Bus time, from the manager (its TPDO 4) |
 | 201h-27Fh, 301h..., 401h..., 501h... | RPDO 1-4, + node ID |
 | 581h-5FFh | USDO reply, 580h + server node ID |
 | 601h-67Fh | USDO request, 600h + client node ID |
@@ -77,8 +78,7 @@ A node sends its TPDOs only when operational. It sends one when its event
 timer runs out (1800h+n-1 sub 5, in ms) or when the application asks. The
 inhibit time (sub 3, in 100 µs) is the shortest gap allowed between two
 sends of the same PDO. The transmission type (sub 2) has to be FEh or FFh
-for now. Both mean event driven. The SYNC types (0 to F0h) will come with
-SYNC.
+for now. Both mean event driven. The SYNC types (0 to F0h) aren't there yet.
 
 The CAN ID of a PDO can be changed over the bus (sub 1 of 1400h+n-1 or
 1800h+n-1). That's how the manager links one module's TPDO to another
@@ -89,6 +89,47 @@ An RPDO that is shorter than its layout is thrown away and the node sends
 EMCY 8210h, once. A longer one is used, since it may just be padding, but if
 it's longer than the next CAN FD size the node sends EMCY 8220h.
 
+## Bus time
+
+The bus has one clock, the manager's. Every node keeps its own copy of it,
+steered to match, so things on different modules can happen at the same
+moment: LEDs blinking together, samples taken together, outputs
+switched together. Between two Skippers the copies agree to within about
+20 ns.
+
+The manager sends SYNC on 080h every 100 ms (1006h), with no data. It notes
+the moment the frame left its CAN controller, and straight after sends that
+moment in its own time on 481h:
+
+| Byte | |
+|---|---|
+| 0-3 | Bus time in µs (1013h) |
+| 4-5 | ns past that µs, 0-999 |
+
+Every other node notes the moment the SYNC arrived, on its own clock. When
+the time follows, it compares the two. The first time it simply takes the
+manager's time. After that it changes the rate of its copy a little at each
+SYNC so the difference goes to zero and stays there, which also takes care
+of the two crystals running at slightly different speeds. If it ever finds
+itself more than 1 ms out, it takes the manager's time again.
+
+Both moments come from the CAN interrupt, which reads the core's cycle
+counter first thing. The interrupt has the highest priority and runs from
+RAM, so the gap between the frame and the reading is short and the same
+every time.
+What is left over is a fixed offset between the sending and the receiving
+side, set once for the hardware (`SB_TIME_RX_OFFSET_NS`).
+
+Bus time never stops. A node that hasn't heard SYNC yet counts from its
+own start. If the SYNC stops (the manager unplugged), the nodes carry on at
+the rate they learnt; between two Skippers that came to about 250 ns of
+drift after 15 s. When the manager comes back they are pulled in again
+without a jump. A manager whose time is more than 1 ms away (one that
+restarted, say) is taken over straight away, and that is a jump.
+
+For CANopen tools this is the usual SYNC, and the time is 1013h in a PDO on
+481h. Bytes 4-5 are extra.
+
 ## Object dictionary
 
 | Index | Sub | Type | Access | |
@@ -96,7 +137,10 @@ it's longer than the next CAN FD size the node sends EMCY 8220h.
 | 1000h | 0 | u32 | ro | Device type |
 | 1001h | 0 | u8 | ro | Error register (bit 0: generic error) |
 | 1010h | 1 | u32 | rw | Write `65766173h` ("save") to store the communication settings |
+| 1005h | 0 | u32 | rw | SYNC CAN ID, 80h. Bit 30 set: this node sends SYNC and bus time |
+| 1006h | 0 | u32 | rw | SYNC period, µs (whole ms; 0 = none). 100000 |
 | 1011h | 1 | u32 | rw | Write `64616F6Ch` ("load") to go back to the defaults at the next reset |
+| 1013h | 0 | u32 | ro | Bus time, µs |
 | 1017h | 0 | u16 | rw | Heartbeat period, ms |
 | 1018h | 1-4 | u32 | ro | Vendor ID, product code, revision, serial number |
 | 1400h-140Fh | 0 | u8 | ro | 2 |
