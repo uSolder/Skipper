@@ -99,6 +99,21 @@ public:
   uint8_t state();          // SB_STATE_PRE_OPERATIONAL, SB_STATE_OPERATIONAL, ...
   bool operational();
 
+  // ---- Bus time ----------------------------------------------------------------
+  //
+  // One clock for the whole bus. The manager sends SYNC every 100 ms with its
+  // time; every other node keeps its own clock in step with it. Bus time
+  // never stops: before the first SYNC a node counts from its own start,
+  // and without a manager it carries on at the rate it learnt. When a
+  // manager turns up, the node takes the manager's time.
+  //
+  //   digitalWrite(LED_BUILTIN, (Bus.micros() / 500000) % 2);   // blinks in step on every board
+  //
+  uint32_t micros();
+  uint64_t nanos();
+  bool timeSynced();        // the manager, or its time arrived in the last ~400 ms
+  uint32_t timeSinceSync(); // ms since the manager's time last arrived; 0xFFFFFFFF never
+
   // ---- Object dictionary -----------------------------------------------------
   //
   // Make a variable readable and writable over the bus at index/sub-index.

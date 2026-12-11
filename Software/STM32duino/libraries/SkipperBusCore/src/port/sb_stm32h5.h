@@ -15,7 +15,13 @@
  *
  * The FDCAN kernel clock must be running; the port only turns on the bus
  * clock. FDCAN1_IT0_IRQHandler is defined here unless SB_H5_NO_IRQ_HANDLER
- * is defined; then call sb_h5_irq() from your own.
+ * is defined; then call sb_h5_irq() from your own. The FDCAN interrupt gets
+ * priority 0 so it can stamp frames for bus time on time; sb_process() must
+ * run at the SysTick priority (or from the main loop), and the lock holds
+ * back only that priority and below.
+ *
+ * Bus time counts the core's cycle counter (DWT CYCCNT), which sb_h5_port()
+ * switches on. Set port.ticks_hz again if the core clock changes later.
  *
  * The settings sector is the last 8 KB of flash. Keep the firmware out of it.
  */
@@ -35,13 +41,14 @@ bool sb_h5_begin_monitor(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_ra
 void sb_h5_end(void);
 void sb_h5_irq(void);
 
-/* Fill in send, save, load, lock and unlock. */
+/* Fill in send, save, load, lock, unlock and ticks. */
 void sb_h5_port(sb_port_t *port);
 bool sb_h5_send(void *context, const sb_frame_t *frame);
 bool sb_h5_save(void *context, const void *data, uint16_t length);
 bool sb_h5_load(void *context, void *data, uint16_t length);
 void sb_h5_lock(void *context);
 void sb_h5_unlock(void *context);
+uint32_t sb_h5_ticks(void *context);
 
 /* 32-bit serial number made from the 96-bit unique ID. */
 uint32_t sb_h5_serial(void);

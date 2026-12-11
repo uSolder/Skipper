@@ -22,6 +22,13 @@
 #define ELEMENT_RTR (1UL << 29)
 #define ELEMENT_BRS (1UL << 20)
 #define ELEMENT_FDF (1UL << 21)
+#define ELEMENT_EFC (1UL << 23)          /* TX: store a TX event */
+#define ELEMENT_MM_STAMP (0x5BUL << 24)  /* TX event marker: report with sb_transmitted() */
+#define RAM_EVENT_ELEMENT 8u
+
+/* The interrupt runs from RAM: from flash, whether its first instructions
+ * are in the cache changes when the time stamp is taken by tens of ns. */
+#define RAM_CODE __attribute__((section(".RamFunc"), noinline))
 
 static sb_node_t *active_node;
 static bool bit_rate_switch;
@@ -138,10 +145,12 @@ static bool start(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_rate, uin
 
   active_node = node;
   can->IR = 0xFFFFFFFFUL;
-  can->IE = FDCAN_IE_RF0NE | FDCAN_IE_BOE;
+  can->IE = FDCAN_IE_RF0NE | FDCAN_IE_TEFNE | FDCAN_IE_BOE;
   can->ILS = 0;
   can->ILE = FDCAN_ILE_EINT0;
-  NVIC_SetPriority(FDCAN1_IT0_IRQn, 6);
+  /* Top priority: the interrupt takes the time stamps for bus time. The
+   * stack's lock only holds back SysTick (see sb_h5_lock). */
+  NVIC_SetPriority(FDCAN1_IT0_IRQn, 0);
   NVIC_EnableIRQ(FDCAN1_IT0_IRQn);
 
   can->CCCR &= ~FDCAN_CCCR_INIT;
@@ -190,7 +199,8 @@ bool sb_h5_send(void *context, const sb_frame_t *f)
   memset(&data[f->length], 0, size - f->length);   /* pad with zeros */
 
   e[0] = f->extended ? (ELEMENT_XTD | (f->id & 0x1FFFFFFFUL)) : ((f->id & 0x7FFUL) << 18);
-  e[1] = (dlc << 16) | ELEMENT_FDF | (bit_rate_switch ? ELEMENT_BRS : 0);
+  e[1] = (dlc << 16) | ELEMENT_FDF | (bit_rate_switch ? ELEMENT_BRS : 0)
+         | ((f->flags & SB_FRAME_STAMP) ? (ELEMENT_EFC | ELEMENT_MM_STAMP) : 0);
   for (uint32_t i = 0; i < size; i += 4) {
     e[2 + i / 4] = (uint32_t)data[i] | ((uint32_t)data[i + 1] << 8) | ((uint32_t)data[i + 2] << 16)
                    | ((uint32_t)data[i + 3] << 24);
@@ -199,11 +209,28 @@ bool sb_h5_send(void *context, const sb_frame_t *f)
   return true;
 }
 
-void sb_h5_irq(void)
+RAM_CODE void sb_h5_irq(void)
 {
+  /* First thing: when the frame was received or sent, as near as we get. */
+  uint32_t stamp = DWT->CYCCNT;
   FDCAN_GlobalTypeDef *can = FDCAN1;
   uint32_t ir = can->IR;
   can->IR = ir;
+
+  /* A TX event that came in after the stamp waits for the next interrupt,
+   * which stamps it again. */
+  while ((ir & FDCAN_IR_TEFN) && (can->TXEFS & FDCAN_TXEFS_EFFL)) {
+    uint32_t index = (can->TXEFS & FDCAN_TXEFS_EFGI) >> FDCAN_TXEFS_EFGI_Pos;
+    volatile const uint32_t *e = (volatile const uint32_t *)(SRAMCAN_BASE + RAM_TX_EVENT + index * RAM_EVENT_ELEMENT);
+    if ((e[1] & (0xFFUL << 24)) == ELEMENT_MM_STAMP && active_node != NULL) {
+      sb_transmitted(active_node, stamp);
+    }
+    can->TXEFA = index;
+  }
+
+  /* The stamp fits a frame only if it was the one and only frame that
+   * brought us here. */
+  bool fresh = (ir & FDCAN_IR_RF0N) && (can->RXF0S & FDCAN_RXF0S_F0FL) == 1;
 
   if ((can->PSR & FDCAN_PSR_BO) && (can->CCCR & FDCAN_CCCR_INIT)) {
     /* Bus-off: start again. The controller waits 128 x 11 recessive bits. */
@@ -217,6 +244,8 @@ void sb_h5_irq(void)
     uint32_t w0 = e[0], w1 = e[1];
     if (!(w0 & ELEMENT_RTR) && active_node != NULL) {
       sb_frame_t f;
+      f.flags = fresh ? SB_FRAME_STAMP : 0;
+      f.stamp = stamp;
       f.extended = (w0 & ELEMENT_XTD) ? 1 : 0;
       f.id = f.extended ? (w0 & 0x1FFFFFFFUL) : ((w0 >> 18) & 0x7FFUL);
       f.length = dlc_bytes[(w1 >> 16) & 0x0F];
@@ -230,11 +259,12 @@ void sb_h5_irq(void)
       sb_receive(active_node, &f);
     }
     can->RXF0A = index;
+    fresh = false;
   }
 }
 
 #ifndef SB_H5_NO_IRQ_HANDLER
-void FDCAN1_IT0_IRQHandler(void)
+RAM_CODE void FDCAN1_IT0_IRQHandler(void)
 {
   sb_h5_irq();
 }
@@ -245,18 +275,44 @@ uint32_t sb_h5_bus_off_count(void)
   return bus_off_count;
 }
 
+/* ---- Clock for bus time ---------------------------------------------------------- */
+
+uint32_t sb_h5_ticks(void *context)
+{
+  (void)context;
+  return DWT->CYCCNT;
+}
+
 /* ---- Critical sections (nestable) ------------------------------------------------ */
+/*
+ * The stack runs from SysTick, so the lock holds back SysTick and anything
+ * at its priority or lower (BASEPRI), and leaves the FDCAN interrupt free:
+ * that only queues frames (sb_receive) and notes times. If SysTick has the
+ * top priority there is no level to mask at, and all interrupts are off.
+ */
 
 static uint32_t lock_depth;
-static uint32_t lock_primask;
+static uint32_t lock_saved;
+
+static uint32_t lock_level(void)
+{
+  return NVIC_GetPriority(SysTick_IRQn) << (8U - __NVIC_PRIO_BITS);
+}
 
 void sb_h5_lock(void *context)
 {
   (void)context;
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+  uint32_t level = lock_level();
+  uint32_t saved;
+  if (level == 0) {
+    saved = __get_PRIMASK();
+    __disable_irq();
+  } else {
+    saved = __get_BASEPRI();
+    __set_BASEPRI_MAX(level);
+  }
   if (lock_depth++ == 0) {
-    lock_primask = primask;
+    lock_saved = saved;
   }
 }
 
@@ -264,7 +320,11 @@ void sb_h5_unlock(void *context)
 {
   (void)context;
   if (lock_depth > 0 && --lock_depth == 0) {
-    __set_PRIMASK(lock_primask);
+    if (lock_level() == 0) {
+      __set_PRIMASK(lock_saved);
+    } else {
+      __set_BASEPRI(lock_saved);
+    }
   }
 }
 
@@ -280,9 +340,15 @@ void sb_h5_unlock(void *context)
 #define SECTOR_SIZE 0x2000UL
 #define SR_ERRORS (FLASH_SR_WRPERR | FLASH_SR_PGSERR | FLASH_SR_STRBERR | FLASH_SR_INCERR)
 
+/* The STM32H523ZE has 512 KB. CMSIS's FLASH_SIZE reads it from the
+ * read-only area, which faults while the instruction cache is on. */
+#ifndef SB_H5_FLASH_SIZE
+#define SB_H5_FLASH_SIZE (512UL * 1024UL)
+#endif
+
 static uint32_t sector_address(void)
 {
-  return FLASH_BASE + FLASH_SIZE - SECTOR_SIZE;
+  return FLASH_BASE + SB_H5_FLASH_SIZE - SECTOR_SIZE;
 }
 
 static uint32_t slot_size(uint16_t length)
@@ -349,6 +415,29 @@ static bool flash_program(uint32_t address, const uint8_t *data, uint32_t length
   return ok;
 }
 
+/* Flash writes, and reads of the read-only area (unique ID), must not go
+ * through the instruction cache. Returns whether it was on. */
+static bool icache_off(void)
+{
+  bool on = (ICACHE->CR & ICACHE_CR_EN) != 0;
+  if (on) {
+    ICACHE->CR &= ~ICACHE_CR_EN;
+    while (ICACHE->SR & ICACHE_SR_BUSYF) {
+    }
+  }
+  return on;
+}
+
+static void icache_on(bool was_on)
+{
+  if (was_on) {
+    ICACHE->CR |= ICACHE_CR_CACHEINV;
+    while (ICACHE->SR & ICACHE_SR_BUSYF) {
+    }
+    ICACHE->CR |= ICACHE_CR_EN;
+  }
+}
+
 bool sb_h5_save(void *context, const void *data, uint16_t length)
 {
   (void)context;
@@ -371,12 +460,7 @@ bool sb_h5_save(void *context, const void *data, uint16_t length)
   bool need_erase = address + size > base + SECTOR_SIZE;
 
   sb_h5_lock(NULL);
-  bool icache = (ICACHE->CR & ICACHE_CR_EN) != 0;
-  if (icache) {
-    ICACHE->CR &= ~ICACHE_CR_EN;
-    while (ICACHE->SR & ICACHE_SR_BUSYF) {
-    }
-  }
+  bool icache = icache_off();
   bool ok = flash_wait() && flash_unlock();
   if (ok && need_erase) {
     ok = flash_erase_sector();
@@ -386,12 +470,7 @@ bool sb_h5_save(void *context, const void *data, uint16_t length)
     ok = flash_program(address, record, size);
   }
   FLASH->NSCR = FLASH_CR_LOCK;
-  if (icache) {
-    ICACHE->CR |= ICACHE_CR_CACHEINV;
-    while (ICACHE->SR & ICACHE_SR_BUSYF) {
-    }
-    ICACHE->CR |= ICACHE_CR_EN;
-  }
+  icache_on(icache);
   sb_h5_unlock(NULL);
 
   return ok && memcmp((const void *)address, record, size) == 0;
@@ -423,17 +502,31 @@ void sb_h5_port(sb_port_t *port)
   port->load = sb_h5_load;
   port->lock = sb_h5_lock;
   port->unlock = sb_h5_unlock;
+  /* The cycle counter is the clock for bus time. */
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  port->ticks = sb_h5_ticks;
+  port->ticks_hz = SystemCoreClock;
 }
 
 /* ---- Identity and pins -------------------------------------------------------------- */
 
 uint32_t sb_h5_serial(void)
 {
-  /* FNV-1a over the 96-bit unique ID. */
-  const volatile uint8_t *uid = (const volatile uint8_t *)UID_BASE;
+  /* FNV-1a over the 96-bit unique ID. The ID area only takes 32-bit reads,
+   * and not through the cache: anything else is a bus fault. */
+  uint32_t words[3];
+  sb_h5_lock(NULL);
+  bool icache = icache_off();
+  for (int i = 0; i < 3; i++) {
+    words[i] = ((const volatile uint32_t *)UID_BASE)[i];
+  }
+  icache_on(icache);
+  sb_h5_unlock(NULL);
+
   uint32_t hash = 2166136261UL;
   for (int i = 0; i < 12; i++) {
-    hash ^= uid[i];
+    hash ^= (uint8_t)(words[i / 4] >> (8 * (i % 4)));
     hash *= 16777619UL;
   }
   return hash;

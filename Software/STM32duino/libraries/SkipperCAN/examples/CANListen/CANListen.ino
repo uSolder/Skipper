@@ -1,12 +1,14 @@
 // Receives the status sent by CANBroadcast. CAN.listen() keeps `status` up
 // to date by itself whenever a message with ID 0x200 arrives; loop() just
-// reads it. Open the Serial Monitor at 115200 baud.
+// reads it. The LED follows the other board's LED.
+// Open the Serial Monitor at 115200 baud.
 
 #include <SkipperCAN.h>
 
 struct Status {
   byte dip;
   byte counter;
+  byte led;
 };
 
 volatile Status status;
@@ -14,7 +16,7 @@ volatile Status status;
 // Called for every 0x200 message. It runs inside an interrupt, so keep it
 // short: no delay(), no Serial, no waiting.
 void messageArrived() {
-  digitalToggle(LED_BUILTIN);
+  digitalWrite(LED_BUILTIN, status.led);
 }
 
 void setup() {

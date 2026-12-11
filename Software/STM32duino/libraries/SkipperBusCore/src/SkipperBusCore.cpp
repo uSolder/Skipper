@@ -105,6 +105,8 @@ bool SkipperBusCore::startController(bool monitor)
   if (!serialSet) {
     node.identity[3] = sb_h5_serial();
   }
+  node.port.ticks_hz = SystemCoreClock;
+  sb_time_producer(&node, false);   // beginManager() turns it on
   __HAL_RCC_FDCAN_CLK_ENABLE();
   pinmap_pinout(digitalPinToPinName(PIN_CAN_TX), PinMap_CAN_TD);
   pinmap_pinout(digitalPinToPinName(PIN_CAN_RX), PinMap_CAN_RD);
@@ -139,7 +141,11 @@ bool SkipperBusCore::beginManager()
 {
   init();
   node.auto_start = true;
-  return begin(SB_MANAGER_ID);
+  if (!begin(SB_MANAGER_ID)) {
+    return false;
+  }
+  sb_time_producer(&node, true);   // SYNC and bus time
+  return true;
 }
 
 bool SkipperBusCore::beginSniffer(bool acknowledge)
@@ -160,6 +166,26 @@ void SkipperBusCore::end()
     running = false;
   }
   node.started = false;
+}
+
+uint32_t SkipperBusCore::micros()
+{
+  return sb_time_micros(&node);
+}
+
+uint64_t SkipperBusCore::nanos()
+{
+  return sb_time_ns(&node);
+}
+
+bool SkipperBusCore::timeSynced()
+{
+  return sb_time_synced(&node);
+}
+
+uint32_t SkipperBusCore::timeSinceSync()
+{
+  return sb_time_since_sync(&node);
 }
 
 uint8_t SkipperBusCore::nodeId()

@@ -1,7 +1,7 @@
 // A Skipper as a module on the Skipper bus.
 // It waits for the manager to give it a node ID, then sends a counter and
-// the reading of A1 every 100 ms, and turns the LED on and off from the
-// manager. Above 3000 on A1 it reports an emergency.
+// the reading of A1 every 100 ms. Above 3000 on A1 it reports an
+// emergency. Its LED blinks from bus time, together with the manager's.
 //
 // Run BusManager (or ModuleManager) on a second Skipper. Put a
 // 120 ohm terminator at each end of the bus.
@@ -14,18 +14,15 @@ struct Status {
 };
 
 volatile Status status;     // sent to the manager
-volatile byte led;          // set by the manager
-volatile uint16_t blinkMs = 0;   // the manager can read and write this
 bool alarm = false;
+unsigned long lastRead = 0;
 
 void setup() {
   Serial.begin(115200);
   pinMode(LED_BUILTIN, OUTPUT);
 
   Bus.transmitPDO(1, status, 100);
-  Bus.receivePDO(1, led);
   Bus.entry(0x2000, 1, status.counter, SB_RO);
-  Bus.entry(0x2001, 0, blinkMs);
   Bus.begin();
 
   Serial.print("Board ID: 0x");
@@ -33,21 +30,21 @@ void setup() {
 }
 
 void loop() {
-  status.counter = status.counter + 1;
-  status.a1 = analogRead(A1);
+  // On for half a second, off for half a second, in bus time.
+  digitalWrite(LED_BUILTIN, (Bus.micros() / 500000) % 2);
 
-  if (status.a1 > 3000 && !alarm) {
-    Bus.emergency(0x5000, status.a1);
-    alarm = true;
-  } else if (status.a1 < 2900 && alarm) {
-    Bus.clearEmergency();
-    alarm = false;
-  }
+  if (millis() - lastRead >= 100) {
+    lastRead = millis();
+    status.counter = status.counter + 1;
+    status.a1 = analogRead(A1);
 
-  if (blinkMs > 0) {
-    digitalWrite(LED_BUILTIN, (millis() / blinkMs) % 2);
-  } else {
-    digitalWrite(LED_BUILTIN, led);
+    if (status.a1 > 3000 && !alarm) {
+      Bus.emergency(0x5000, status.a1);
+      alarm = true;
+    } else if (status.a1 < 2900 && alarm) {
+      Bus.clearEmergency();
+      alarm = false;
+    }
   }
 
   // Show changes of node ID and state.
@@ -63,5 +60,4 @@ void loop() {
       Serial.println(Bus.operational() ? ": operational" : ": waiting for start");
     }
   }
-  delay(10);
 }
