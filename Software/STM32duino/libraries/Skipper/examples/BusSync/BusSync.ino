@@ -1,12 +1,10 @@
-// A Skipper on the Skipper bus. Load it on every board on the bus, and set
-// manager to true on one of them: that board runs the bus.
+// Skippers on the Skipper bus, blinking together. Load it on every board on
+// the bus and turn on DIP switch 0 on one of them: that board runs the bus.
 //
-// The LEDs blink from bus time, so they all blink together.
+// The LEDs blink from bus time, so they all blink at the same moment.
 // Put a 120 ohm terminator at each end of the bus.
 
 #include <SkipperBusCore.h>
-
-bool manager = false;   // true on one board only
 
 // Runs every half second of bus time, on every board at the same moment.
 // time is the bus time it was set for, in microseconds.
@@ -16,9 +14,10 @@ void blink(uint64_t time) {
 
 void setup() {
   pinMode(LED_BUILTIN, OUTPUT);
+  pinMode(DIP0, INPUT);
 
-  if (manager) {
-    Bus.beginManager();
+  if (digitalRead(DIP0) == HIGH) {
+    Bus.beginManager();   // DIP 0 on: this board runs the bus
   } else {
     Bus.begin();
   }
