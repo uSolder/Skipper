@@ -25,6 +25,8 @@ typedef struct {
   bool clock;
   double ppm;
   uint32_t offset;
+  bool alarm_set, alarm_pending;
+  uint32_t alarm_ticks;
 } sim_t;
 
 static sim_t sims[MAX_NODES];
@@ -92,9 +94,73 @@ static uint32_t ticks_at(const sim_t *s, uint64_t ns)
   return s->offset + (uint32_t)(uint64_t)ticks;
 }
 
+static bool in_alarm;   /* time passes while an alarm spins */
 static uint32_t sim_ticks(void *ctx)
 {
+  if (in_alarm) {
+    true_ns += 3;
+  }
   return ticks_at(ctx, true_ns);
+}
+
+static void sim_alarm(void *ctx, uint32_t ticks)
+{
+  sim_t *s = ctx;
+  s->alarm_ticks = ticks;
+  s->alarm_set = true;
+}
+
+static void sim_alarm_now(void *ctx)
+{
+  ((sim_t *)ctx)->alarm_pending = true;
+}
+
+/* When this node's clock reaches its alarm, from now on. */
+static uint64_t alarm_ns(const sim_t *s)
+{
+  if (s->alarm_pending) {
+    return true_ns;
+  }
+  int32_t d = (int32_t)(s->alarm_ticks - ticks_at(s, true_ns));
+  if (d <= 0) {
+    return true_ns;
+  }
+  double per_ns = (SIM_HZ / 1e9) * (1.0 + s->ppm / 1e6);
+  uint64_t t = true_ns + (uint64_t)(d / per_ns);
+  while (ticks_at(s, t) - s->alarm_ticks > 0x80000000u) {   /* not reached yet */
+    t++;
+  }
+  return t;
+}
+
+/* Run the alarm interrupts due up to this moment, in order. */
+static void alarms_until(uint64_t limit)
+{
+  for (;;) {
+    int best = -1;
+    uint64_t best_ns = limit + 1;
+    for (int k = 0; k < sim_count; k++) {
+      sim_t *s = &sims[k];
+      if (s->on_bus && (s->alarm_pending || s->alarm_set)) {
+        uint64_t t = alarm_ns(s);
+        if (t < best_ns) {
+          best_ns = t;
+          best = k;
+        }
+      }
+    }
+    if (best < 0) {
+      break;
+    }
+    if (best_ns > true_ns) {
+      true_ns = best_ns;
+    }
+    sims[best].alarm_pending = false;
+    sims[best].alarm_set = false;
+    in_alarm = true;
+    sb_alarm(&sims[best].node);
+    in_alarm = false;
+  }
 }
 
 static uint32_t sim_millis(void *ctx)
@@ -133,6 +199,7 @@ static void step(void)
   for (int i = 0; i < count; i++) {
     /* Frames go out one after another early in the millisecond. */
     uint64_t at = (uint64_t)now_ms * 1000000u + 100000u + (uint64_t)i * 20000u + (uint64_t)(rand() % 1000);
+    alarms_until(at);
     true_ns = at;
     sb_frame_t f = frames[i];
     if ((f.flags & SB_FRAME_STAMP) && sims[from[i]].clock) {
@@ -150,12 +217,14 @@ static void step(void)
       }
     }
   }
+  alarms_until((uint64_t)now_ms * 1000000u + 900000u);
   true_ns = (uint64_t)now_ms * 1000000u + 900000u;
   for (int k = 0; k < sim_count; k++) {
     if (sims[k].on_bus) {
       sb_process(&sims[k].node);
     }
   }
+  alarms_until((uint64_t)now_ms * 1000000u + 999999u);
   now_ms++;
 }
 
@@ -789,6 +858,8 @@ static sb_node_t *add_clock(uint32_t serial, double ppm, uint32_t offset)
   s->offset = offset;
   n->port.ticks = sim_ticks;
   n->port.ticks_hz = SIM_HZ;
+  n->port.alarm = sim_alarm;
+  n->port.alarm_now = sim_alarm_now;
   return n;
 }
 
@@ -811,7 +882,7 @@ static void test_bus_time(void)
   run(5);
   CHECK(sent(SB_COB_SYNC, -1) != NULL && sent(SB_COB_SYNC, -1)->length == 0);
   const sb_frame_t *t = sent(SB_COB_BUS_TIME, -1);
-  CHECK(t != NULL && t->length == 6);
+  CHECK(t != NULL && t->length == 8);
   CHECK(sb_time_synced(fast) && sb_time_synced(slow));
   CHECK(fast->time.steps == 1);
   CHECK(sb_time_since_sync(mgr) == 0);
@@ -894,6 +965,124 @@ static void test_bus_time(void)
   run(300);
   CHECK(fast->time.steps == 2);
   CHECK(sb_time_synced(fast));
+
+  /* Past 2^32 us (71 minutes): the nodes still agree on the whole time. */
+  for (int m = 0; m < 2; m++) {
+    mgr->time.map[m].bus += 5000000000000ULL;   /* about 83 minutes on */
+  }
+  run(300);
+  CHECK(fast->time.steps == 3);
+  int64_t apart = time_apart(mgr, fast);
+  CHECK(apart > -2000 && apart < 2000);
+}
+
+/* What each node's timer callback saw: real time and its bus time. */
+#define FIRES 256
+static uint64_t fire_true[3][FIRES], fire_bus[3][FIRES];
+static int fires[3];
+static sb_node_t *timer_nodes[3];
+static void fired(int k)
+{
+  if (fires[k] < FIRES) {
+    fire_true[k][fires[k]] = true_ns;
+    fire_bus[k][fires[k]] = sb_time_ns(timer_nodes[k]);
+  }
+  fires[k]++;
+}
+static void fired0(void) { fired(0); }
+static void fired1(void) { fired(1); }
+static void fired2(void) { fired(2); }
+static int once_count;
+static void once(void) { once_count++; }
+
+static void test_timers(void)
+{
+  printf("Timers at bus times\n");
+  reset_sim();
+  srand(2);
+  stamp_jitter_ns = 50;
+  now_ms = 9000;
+  sb_node_t *mgr = add_clock(0x1111, 0, 0x89ABCDEF);
+  sb_node_t *a = add_clock(0xA, 30, 0xFFF00000);
+  sb_node_t *b = add_clock(0xB, -15, 3);
+  timer_nodes[0] = mgr;
+  timer_nodes[1] = a;
+  timer_nodes[2] = b;
+  sb_start(mgr, 1);
+  sb_start(a, 2);
+  sb_start(b, 3);
+  sb_time_producer(mgr, true);
+  run(3000);
+
+  /* Every 1 ms from a time 10 ms ahead, on all three. */
+  true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;
+  uint64_t first = (sb_time_ns(mgr) / 1000000u + 10u) * 1000000u + 123456u;
+  memset(fires, 0, sizeof(fires));
+  int t0 = sb_timer_every(mgr, 1000000u, first, fired0);
+  int t1 = sb_timer_every(a, 1000000u, first, fired1);
+  int t2 = sb_timer_every(b, 1000000u, first, fired2);
+  CHECK(t0 >= 0 && t1 >= 0 && t2 >= 0);
+  run(110);
+  CHECK(fires[0] >= 99 && fires[0] <= 101 && fires[1] == fires[0] && fires[2] == fires[0]);
+  CHECK(fire_bus[0][0] >= first && fire_bus[0][0] - first < 20);   /* the first one lands on it */
+  int64_t worst = 0, late = 0;
+  for (int i = 0; i < fires[0] && i < FIRES; i++) {
+    for (int k = 1; k < 3; k++) {
+      int64_t d = (int64_t)(fire_true[k][i] - fire_true[0][i]);
+      if (d < 0) d = -d;
+      if (d > worst) worst = d;
+    }
+    for (int k = 0; k < 3; k++) {
+      int64_t l = (int64_t)(fire_bus[k][i] - (first + (uint64_t)i * 1000000u));
+      if (l < 0) l = -l;
+      if (l > late) late = l;
+    }
+  }
+  printf("  1 ms timers: worst %lld ns apart between boards, %lld ns off in bus time\n",(long long)worst, (long long)late);
+  CHECK(worst < 300);
+  CHECK(late < 300);
+
+  /* Cancel. */
+  sb_timer_cancel(a, t1);
+  int count = fires[1];
+  run(20);
+  CHECK(fires[1] == count);
+
+  /* A first time long past: carries on in step with it. */
+  int t3 = sb_timer_every(a, 1000000u, first - 2000000000ULL, fired1);
+  CHECK(t3 >= 0);
+  count = fires[1];
+  run(20);
+  CHECK(fires[1] >= count + 19);
+  if (fires[1] > count && fires[1] <= FIRES) {
+    uint64_t phase = (fire_bus[1][fires[1] - 1] - first + 2000000000ULL) % 1000000u;
+    CHECK(phase < 300 || phase > 1000000u - 300);
+  }
+
+  /* Once, in the past: straight away. In the future: once. */
+  once_count = 0;
+  true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;
+  CHECK(sb_timer_at(b, sb_time_ns(b) - 1000u, once) >= 0);
+  run(1);
+  CHECK(once_count == 1);
+  true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;
+  CHECK(sb_timer_at(b, sb_time_ns(b) + 250000000ULL, once) >= 0);   /* beyond one alarm period */
+  run(240);
+  CHECK(once_count == 1);
+  run(20);
+  CHECK(once_count == 2);
+
+  /* All in use. */
+  for (int i = 0; i < SB_MAX_TIMERS; i++) sb_timer_cancel(mgr, i);
+  run(2);
+  int ids = 0;
+  while (sb_timer_at(mgr, sb_time_ns(mgr) + 1000000000ULL, once) >= 0) ids++;
+  CHECK(ids == SB_MAX_TIMERS);
+
+  /* No alarm in the port. */
+  sb_node_t *plain = add_node(1, 0xC);
+  CHECK(sb_timer_at(plain, 0, once) == -1);
+  stamp_jitter_ns = 0;
 }
 
 int main(void)
@@ -908,6 +1097,7 @@ int main(void)
   test_pdo_settings();
   test_collision();
   test_bus_time();
+  test_timers();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

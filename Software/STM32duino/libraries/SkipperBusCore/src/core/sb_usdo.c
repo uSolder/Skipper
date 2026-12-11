@@ -81,7 +81,7 @@ static uint8_t builtin(sb_node_t *n, uint16_t index, uint8_t sub, bool write, ui
   } else if (index == 0x1006 && sub == 0) {
     v = n->time.period_us; s = 4; writable = true;
   } else if (index == 0x1013 && sub == 0) {
-    v = sb_time_micros(n); s = 4;
+    v = (uint32_t)sb_time_micros(n); s = 4;
   } else if (index == 0x1010 || index == 0x1011) {
     if (sub == 0) {
       v = 1; s = 1;

@@ -20,8 +20,10 @@
  * run at the SysTick priority (or from the main loop), and the lock holds
  * back only that priority and below.
  *
- * Bus time counts the core's cycle counter (DWT CYCCNT), which sb_h5_port()
- * switches on. Set port.ticks_hz again if the core clock changes later.
+ * Bus time counts TIM5, which sb_h5_port() starts; its compare channel 1
+ * is the alarm for timers at bus times (priority 1, just below FDCAN). The
+ * vector table is copied to RAM to take TIM5's interrupt. Set
+ * port.ticks_hz to TIM5's clock if it isn't SystemCoreClock.
  *
  * The settings sector is the last 8 KB of flash. Keep the firmware out of it.
  */
@@ -41,7 +43,7 @@ bool sb_h5_begin_monitor(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_ra
 void sb_h5_end(void);
 void sb_h5_irq(void);
 
-/* Fill in send, save, load, lock, unlock and ticks. */
+/* Fill in send, save, load, lock, unlock, ticks and the alarm. */
 void sb_h5_port(sb_port_t *port);
 bool sb_h5_send(void *context, const sb_frame_t *frame);
 bool sb_h5_save(void *context, const void *data, uint16_t length);
@@ -49,6 +51,8 @@ bool sb_h5_load(void *context, void *data, uint16_t length);
 void sb_h5_lock(void *context);
 void sb_h5_unlock(void *context);
 uint32_t sb_h5_ticks(void *context);
+void sb_h5_alarm(void *context, uint32_t ticks);
+void sb_h5_alarm_now(void *context);
 
 /* 32-bit serial number made from the 96-bit unique ID. */
 uint32_t sb_h5_serial(void);

@@ -48,6 +48,9 @@ extern "C" {
 #ifndef SB_TX_QUEUE
 #define SB_TX_QUEUE 16         /* frames waiting for room in the controller */
 #endif
+#ifndef SB_MAX_TIMERS
+#define SB_MAX_TIMERS 4        /* sb_timer_at() / sb_timer_every() at once */
+#endif
 #ifndef SB_HEARTBEAT_WATCH
 #define SB_HEARTBEAT_WATCH 1   /* keep the state of every node on the bus */
 #endif
@@ -175,6 +178,19 @@ extern "C" {
 #define SB_TIME_RX_OFFSET_NS 0
 #endif
 
+/* Timers: the alarm interrupt is set this many ns early, and the rest is
+ * a spin on the tick counter, so a callback starts on time instead of one
+ * interrupt entry late. Make it more than the alarm interrupt's latency. */
+#ifndef SB_TIMER_LEAD_NS
+#define SB_TIMER_LEAD_NS 2000u
+#endif
+
+/* Put on the timer interrupt code (sb_alarm) to run it from RAM, where it
+ * runs the same time every time. */
+#ifndef SB_RAM_CODE
+#define SB_RAM_CODE
+#endif
+
 /* PDO transmission types (1400h/1800h sub 2). Only event driven ones so far. */
 #define SB_PDO_EVENT             0xFE
 #define SB_PDO_EVENT_PROFILE     0xFF
@@ -206,6 +222,10 @@ typedef struct {
    * time uses millis. */
   uint32_t (*ticks)(void *context);
   uint32_t ticks_hz;
+  /* Timers at a bus time: interrupt when ticks reaches this value (at once
+   * if it already has), and interrupt now. The interrupt calls sb_alarm(). */
+  void (*alarm)(void *context, uint32_t ticks);
+  void (*alarm_now)(void *context);
   /* Settings storage (node ID, heartbeat, PDO IDs). */
   bool (*save)(void *context, const void *data, uint16_t length);
   bool (*load)(void *context, void *data, uint16_t length);
@@ -363,14 +383,18 @@ struct sb_node {
     uint8_t data[8];
   } lss_reply;
 
-  /* Bus time. Local ticks extended to 64 bits, mapped to bus time in ns:
-   * bus = ref_bus + (local - ref_local) * rate, rate in ns per tick << 32. */
+  /* Bus time: bus ns = map.bus + (ticks - map.ticks) * map.rate, rate in
+   * ns per tick << 32. Two copies: the stack fills the spare one and then
+   * switches, so interrupts can read it at any moment. */
   struct {
     uint32_t hz;
-    uint32_t low;
-    uint64_t local;
-    uint64_t ref_local, ref_bus;
-    uint64_t rate, rate_nominal;
+    struct {
+      uint32_t ticks;
+      uint64_t bus;
+      uint64_t rate;
+    } map[2];
+    volatile uint8_t current;
+    uint64_t rate_nominal;
     int64_t freq;              /* rate correction, 2^-32 */
     bool producer;
     uint32_t period_us;        /* 1006h */
@@ -382,11 +406,22 @@ struct sb_node {
     uint8_t rx_pending;        /* consumer: a SYNC waits for its time */
     uint32_t rx_stamp, rx_ms;
     bool synced, have_previous;
-    uint64_t previous_local, previous_bus;
+    uint32_t previous_ticks;
+    uint64_t previous_bus;
     uint32_t last_ms;
     int32_t error_ns;          /* last measured, before correction */
     uint32_t steps;            /* hard sets */
   } time;
+
+  /* Timers at bus times. Only the alarm interrupt changes an active one. */
+  struct {
+    volatile uint8_t state;    /* free, claimed, requested, active, cancel */
+    bool started;              /* has run at least once */
+    uint64_t next, period;     /* bus ns; period 0: once */
+    void (*callback)(void);
+  } timers[SB_MAX_TIMERS];
+  bool alarm_running;
+  volatile bool time_stepped;  /* bus time jumped: repeating timers catch up */
 
   /* Callbacks, all called from sb_process(). */
   void (*on_state)(sb_node_t *node, uint8_t state);                 /* own NMT state */
@@ -438,9 +473,9 @@ bool sb_send(sb_node_t *node, const sb_frame_t *frame);      /* raw CAN: user ID
  */
 void sb_time_producer(sb_node_t *node, bool on);
 uint64_t sb_time_ns(sb_node_t *node);
-uint32_t sb_time_micros(sb_node_t *node);
+uint64_t sb_time_micros(sb_node_t *node);
 /* Bus time of a port tick stamp from the last second or so. */
-uint64_t sb_time_at(sb_node_t *node, uint32_t stamp);
+uint64_t sb_time_stamp_ns(sb_node_t *node, uint32_t stamp);
 /* ms since the last bus time from the producer; UINT32_MAX if none yet,
  * 0 on the producer. Without a producer the time keeps counting at the
  * rate it learnt, and drifts slowly. */
@@ -449,6 +484,17 @@ uint32_t sb_time_since_sync(sb_node_t *node);
 bool sb_time_synced(sb_node_t *node);
 /* From the port's interrupt: a frame sent with SB_FRAME_STAMP has left. */
 void sb_transmitted(sb_node_t *node, uint32_t stamp);
+
+/* Call a function at a bus time, or every period from a first time (a
+ * first time already past carries on from the next one in step with it).
+ * The callback runs in the alarm interrupt. Returns a timer number for
+ * sb_timer_cancel(), or -1 if all SB_MAX_TIMERS are in use or the port has
+ * no alarm. */
+int sb_timer_at(sb_node_t *node, uint64_t bus_ns, void (*callback)(void));
+int sb_timer_every(sb_node_t *node, uint64_t period_ns, uint64_t first_ns, void (*callback)(void));
+void sb_timer_cancel(sb_node_t *node, int timer);
+/* From the port's alarm interrupt. */
+void sb_alarm(sb_node_t *node);
 
 /* ---- Manager ------------------------------------------------------------- */
 

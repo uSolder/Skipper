@@ -109,10 +109,25 @@ public:
   //
   //   digitalWrite(LED_BUILTIN, (Bus.micros() / 500000) % 2);   // blinks in step on every board
   //
-  uint32_t micros();
+  // Bus time is 64 bits and doesn't wrap.
+  uint64_t micros();
   uint64_t nanos();
   bool timeSynced();        // the manager, or its time arrived in the last ~400 ms
   uint32_t timeSinceSync(); // ms since the manager's time last arrived; 0xFFFFFFFF never
+
+  // Run a function at a bus time, on every board at the same moment:
+  //
+  //   Bus.at(5000000, flash);            // once, at bus time 5 s
+  //   Bus.every(1000, 5145134, sample);  // every 1 ms, the first at 5145134
+  //
+  // A start time already past carries on in step with it, so
+  // Bus.every(500000, 0, blink) runs on every half second of bus time.
+  // Times are bus micros, as Bus.micros(). The function runs in an
+  // interrupt: keep it short, no delay() or Serial.
+  // Returns a timer number for cancel(), or -1 when all 4 are in use.
+  int at(uint64_t busMicros, void (*callback)());
+  int every(uint32_t periodMicros, uint64_t startMicros, void (*callback)());
+  void cancel(int timer);
 
   // ---- Object dictionary -----------------------------------------------------
   //

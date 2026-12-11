@@ -31,6 +31,7 @@
 #define RAM_CODE __attribute__((section(".RamFunc"), noinline))
 
 static sb_node_t *active_node;
+static void alarm_start(void);
 static bool bit_rate_switch;
 static volatile uint32_t bus_off_count;
 
@@ -152,6 +153,7 @@ static bool start(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_rate, uin
    * stack's lock only holds back SysTick (see sb_h5_lock). */
   NVIC_SetPriority(FDCAN1_IT0_IRQn, 0);
   NVIC_EnableIRQ(FDCAN1_IT0_IRQn);
+  alarm_start();
 
   can->CCCR &= ~FDCAN_CCCR_INIT;
   return wait_bit(&can->CCCR, FDCAN_CCCR_INIT, false);
@@ -212,7 +214,7 @@ bool sb_h5_send(void *context, const sb_frame_t *f)
 RAM_CODE void sb_h5_irq(void)
 {
   /* First thing: when the frame was received or sent, as near as we get. */
-  uint32_t stamp = DWT->CYCCNT;
+  uint32_t stamp = TIM5->CNT;
   FDCAN_GlobalTypeDef *can = FDCAN1;
   uint32_t ir = can->IR;
   can->IR = ir;
@@ -275,12 +277,80 @@ uint32_t sb_h5_bus_off_count(void)
   return bus_off_count;
 }
 
-/* ---- Clock for bus time ---------------------------------------------------------- */
+/* ---- Clock and alarm for bus time: TIM5 --------------------------------------------- */
+/*
+ * TIM5 counts freely at the timer clock; its compare channel 1 is the alarm
+ * for sb_timer_at() / sb_timer_every(). The Arduino core has its own
+ * TIM5_IRQHandler, so the vector table is copied to RAM and TIM5's entry
+ * points here instead (it also starts faster from RAM).
+ */
 
-uint32_t sb_h5_ticks(void *context)
+#define VECTORS 256u   /* more than any STM32H5 has */
+static uint32_t ram_vectors[VECTORS] __attribute__((aligned(1024)));
+
+static RAM_CODE void alarm_irq(void)
+{
+  TIM5->SR = ~TIM_SR_CC1IF;
+  if (active_node != NULL) {
+    sb_alarm(active_node);
+  }
+}
+
+static void clock_start(void)
+{
+  if (TIM5->CR1 & TIM_CR1_CEN) {
+    return;
+  }
+  RCC->APB1LENR |= RCC_APB1LENR_TIM5EN;
+  (void)RCC->APB1LENR;
+  TIM5->PSC = 0;
+  TIM5->ARR = 0xFFFFFFFFUL;
+  TIM5->EGR = TIM_EGR_UG;
+  TIM5->SR = 0;
+  TIM5->CR1 = TIM_CR1_CEN;
+}
+
+static void alarm_start(void)
+{
+  if (SCB->VTOR != (uint32_t)ram_vectors) {
+    const uint32_t *flash = (const uint32_t *)SCB->VTOR;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    for (uint32_t i = 0; i < VECTORS; i++) {
+      ram_vectors[i] = flash[i];
+    }
+    ram_vectors[16 + TIM5_IRQn] = (uint32_t)alarm_irq;
+    __DSB();
+    SCB->VTOR = (uint32_t)ram_vectors;
+    __DSB();
+    __ISB();
+    __set_PRIMASK(primask);
+  }
+  /* Just below the FDCAN interrupt, so frames are still stamped on time. */
+  NVIC_SetPriority(TIM5_IRQn, 1);
+  NVIC_EnableIRQ(TIM5_IRQn);
+}
+
+RAM_CODE uint32_t sb_h5_ticks(void *context)
 {
   (void)context;
-  return DWT->CYCCNT;
+  return TIM5->CNT;
+}
+
+void sb_h5_alarm(void *context, uint32_t ticks)
+{
+  (void)context;
+  TIM5->CCR1 = ticks;
+  TIM5->DIER |= TIM_DIER_CC1IE;
+  if ((int32_t)(ticks - TIM5->CNT) <= 8) {
+    NVIC_SetPendingIRQ(TIM5_IRQn);   /* there already, or about to be */
+  }
+}
+
+void sb_h5_alarm_now(void *context)
+{
+  (void)context;
+  NVIC_SetPendingIRQ(TIM5_IRQn);
 }
 
 /* ---- Critical sections (nestable) ------------------------------------------------ */
@@ -299,9 +369,21 @@ static uint32_t lock_level(void)
   return NVIC_GetPriority(SysTick_IRQn) << (8U - __NVIC_PRIO_BITS);
 }
 
+/* In an interrupt above SysTick (the timer callbacks) nothing the lock
+ * guards against can happen, and taking it there would upset the saved
+ * level of the code it interrupted. */
+static bool above_lock(void)
+{
+  uint32_t exception = __get_IPSR();
+  return exception != 0 && NVIC_GetPriority((IRQn_Type)((int32_t)exception - 16)) < NVIC_GetPriority(SysTick_IRQn);
+}
+
 void sb_h5_lock(void *context)
 {
   (void)context;
+  if (above_lock()) {
+    return;
+  }
   uint32_t level = lock_level();
   uint32_t saved;
   if (level == 0) {
@@ -319,6 +401,9 @@ void sb_h5_lock(void *context)
 void sb_h5_unlock(void *context)
 {
   (void)context;
+  if (above_lock()) {
+    return;
+  }
   if (lock_depth > 0 && --lock_depth == 0) {
     if (lock_level() == 0) {
       __set_PRIMASK(lock_saved);
@@ -502,11 +587,12 @@ void sb_h5_port(sb_port_t *port)
   port->load = sb_h5_load;
   port->lock = sb_h5_lock;
   port->unlock = sb_h5_unlock;
-  /* The cycle counter is the clock for bus time. */
-  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  /* TIM5 is the clock for bus time, and its alarm. */
+  clock_start();
   port->ticks = sb_h5_ticks;
-  port->ticks_hz = SystemCoreClock;
+  port->ticks_hz = SystemCoreClock;   /* the timer clock; set it if APB1 is divided */
+  port->alarm = sb_h5_alarm;
+  port->alarm_now = sb_h5_alarm_now;
 }
 
 /* ---- Identity and pins -------------------------------------------------------------- */

@@ -217,7 +217,6 @@ void loop() {
   100 ms. `sensor.read(index, sub, value)` / `write(...)` wait for the
   answer.
 * A module that reboots is started again automatically.
-* **ModuleList** prints the board ID of every module on the bus.
 
 **SkipperBusCore** is the protocol stack underneath, as a `Bus` object. Use it to make a Skipper a module itself, or for anything
 SkipperBus doesn't cover:
@@ -237,6 +236,12 @@ Bus.begin();                        // node ID from the manager
 * Raw CAN on the IDs the protocol doesn't use (0x680-0x6DF and every 29-bit ID):
   `send()`, `sendExtended()`, `available()`, `read()`.
 * `beginSniffer()` receives every frame on the bus.
+* Bus time: `Bus.micros()` is the same on every board, kept in step by the
+  manager. `timeSynced()` and `timeSinceSync()` tell whether the manager's
+  time is arriving. Without a manager it keeps counting.
+* Timers on bus time: `Bus.at(time, fn)` and `Bus.every(period, start, fn)`
+  run `fn` from an interrupt at that bus time (µs), within about 0.3 µs, so
+  every board runs it together.
 * Heartbeats and PDOs run from the 1 ms SysTick interrupt, so they keep
   going during `delay()`. `receivePDO()` callbacks run there too: keep them
   short.
@@ -245,10 +250,8 @@ Bus.begin();                        // node ID from the manager
 * The core (`src/core`) is plain C with no HAL, and builds bare-metal for
   module firmware; `src/port` has the STM32H5 driver.
 
-Examples: *SkipperBus* **ModuleManager** and **ModuleList**;
-*SkipperBusCore* **BusNode** (a Skipper as a module), **BusManager**
-and **BusSniffer**. For two boards, load BusNode on one and
-ModuleManager (with the first board's ID) on the other.
+Example: *SkipperBusCore* **BusNode**. Load it on every board and set
+`manager = true` on one of them; the LEDs then blink together.
 
 The protocol details (CAN IDs, USDO, EMCY and LSS layouts, what the manager
 does at start) are in

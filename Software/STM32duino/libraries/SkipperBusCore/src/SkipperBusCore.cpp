@@ -105,7 +105,8 @@ bool SkipperBusCore::startController(bool monitor)
   if (!serialSet) {
     node.identity[3] = sb_h5_serial();
   }
-  node.port.ticks_hz = SystemCoreClock;
+  uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();   // TIM5 runs at twice PCLK1 if APB1 is divided
+  node.port.ticks_hz = pclk1 == HAL_RCC_GetHCLKFreq() ? pclk1 : 2 * pclk1;
   sb_time_producer(&node, false);   // beginManager() turns it on
   __HAL_RCC_FDCAN_CLK_ENABLE();
   pinmap_pinout(digitalPinToPinName(PIN_CAN_TX), PinMap_CAN_TD);
@@ -168,7 +169,7 @@ void SkipperBusCore::end()
   node.started = false;
 }
 
-uint32_t SkipperBusCore::micros()
+uint64_t SkipperBusCore::micros()
 {
   return sb_time_micros(&node);
 }
@@ -186,6 +187,21 @@ bool SkipperBusCore::timeSynced()
 uint32_t SkipperBusCore::timeSinceSync()
 {
   return sb_time_since_sync(&node);
+}
+
+int SkipperBusCore::at(uint64_t busMicros, void (*callback)())
+{
+  return sb_timer_at(&node, busMicros * 1000u, callback);
+}
+
+int SkipperBusCore::every(uint32_t periodMicros, uint64_t startMicros, void (*callback)())
+{
+  return sb_timer_every(&node, (uint64_t)periodMicros * 1000u, startMicros * 1000u, callback);
+}
+
+void SkipperBusCore::cancel(int timer)
+{
+  sb_timer_cancel(&node, timer);
 }
 
 uint8_t SkipperBusCore::nodeId()
