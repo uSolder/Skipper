@@ -49,3 +49,14 @@ jobs:
           arduino-cli compile -b usolder:stm32:skipper:usb=CDCgen --warnings all libraries/Skipper/examples/Blink || status=1
           echo "::endgroup::"
           exit $status
+
+  bus-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the Skipper bus core on the host
+        working-directory: Software/STM32duino/libraries/SkipperBusCore/extras/test
+        run: |
+          gcc -std=c99 -Wall -Wextra -I../../src/core test_core.c ../../src/core/sb_*.c -o test_core
+          ./test_core

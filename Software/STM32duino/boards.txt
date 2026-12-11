@@ -30,7 +30,8 @@ skipper.build.flash_offset=0x0
 skipper.build.st_extra_flags=-D{build.product_line} {build.enable_usb} {build.xSerial}
 skipper.build.extra_flags='-DUSB_MANUFACTURER_STRING="uSolder"' '-DUSB_PRODUCT_STRING="Skipper"'
 
-skipper.upload.maximum_size=524288
+# The last 8 KB flash sector holds settings (the SkipperBusCore node ID etc.)
+skipper.upload.maximum_size=516096
 skipper.upload.maximum_data_size=278528
 
 # USB CDC/HID on the USB-C DRP connector
