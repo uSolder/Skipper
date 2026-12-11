@@ -189,14 +189,29 @@ uint32_t SkipperBusCore::timeSinceSync()
   return sb_time_since_sync(&node);
 }
 
-int SkipperBusCore::at(uint64_t busMicros, void (*callback)())
+// Timer times are whole micros, so ns / 1000 is exact: shift out the 8 and
+// multiply by the inverse of 125 (mod 2^64). Much quicker than a division,
+// and it runs before the sketch's callback.
+static SB_RAM_CODE void callMicros(uint64_t busNs, void *callback)
 {
-  return sb_timer_at(&node, busMicros * 1000u, callback);
+  reinterpret_cast<void (*)(uint64_t)>(callback)((busNs >> 3) * 0x1CAC083126E978D5ULL);
 }
 
-int SkipperBusCore::every(uint32_t periodMicros, uint64_t startMicros, void (*callback)())
+int SkipperBusCore::at(uint64_t busMicros, void (*callback)(uint64_t time))
 {
-  return sb_timer_every(&node, (uint64_t)periodMicros * 1000u, startMicros * 1000u, callback);
+  if (callback == nullptr) {
+    return -1;
+  }
+  return sb_timer_at(&node, busMicros * 1000u, callMicros, reinterpret_cast<void *>(callback));
+}
+
+int SkipperBusCore::every(uint32_t periodMicros, uint64_t startMicros, void (*callback)(uint64_t time))
+{
+  if (callback == nullptr) {
+    return -1;
+  }
+  return sb_timer_every(&node, (uint64_t)periodMicros * 1000u, startMicros * 1000u, callMicros,
+                        reinterpret_cast<void *>(callback));
 }
 
 void SkipperBusCore::cancel(int timer)

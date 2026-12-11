@@ -152,6 +152,10 @@ moment, the callback can start up to about 0.3 µs later.
 Bus.at(5000000, flash);             // once, at bus time 5 s
 Bus.every(1000, 5145134, sample);   // every 1 ms, the first at 5145134 µs
 Bus.every(500000, 0, blink);        // every half second, on whole half seconds
+
+void blink(uint64_t time) {         // time: the bus time it was set for, µs
+  digitalWrite(LED_BUILTIN, (time / 500000) % 2);
+}
 ```
 
 A start time already past is fine: the timer starts on the next time in

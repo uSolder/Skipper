@@ -240,8 +240,9 @@ Bus.begin();                        // node ID from the manager
   manager. `timeSynced()` and `timeSinceSync()` tell whether the manager's
   time is arriving. Without a manager it keeps counting.
 * Timers on bus time: `Bus.at(time, fn)` and `Bus.every(period, start, fn)`
-  run `fn` from an interrupt at that bus time (µs), within about 0.3 µs, so
-  every board runs it together.
+  run `fn(time)` from an interrupt at that bus time (µs), within about
+  0.3 µs, so every board runs it together. `time` is the bus time it was
+  set for.
 * Heartbeats and PDOs run from the 1 ms SysTick interrupt, so they keep
   going during `delay()`. `receivePDO()` callbacks run there too: keep them
   short.

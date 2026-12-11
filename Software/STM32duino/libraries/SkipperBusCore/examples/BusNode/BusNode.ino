@@ -9,8 +9,9 @@
 bool manager = false;   // true on one board only
 
 // Runs every half second of bus time, on every board at the same moment.
-void blink() {
-  digitalWrite(LED_BUILTIN, (Bus.micros() / 500000) % 2);
+// time is the bus time it was set for, in microseconds.
+void blink(uint64_t time) {
+  digitalWrite(LED_BUILTIN, (time / 500000) % 2);
 }
 
 void setup() {

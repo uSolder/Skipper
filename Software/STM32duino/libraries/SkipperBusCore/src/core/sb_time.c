@@ -291,7 +291,7 @@ bool sb_time_synced(sb_node_t *n)
 
 /* ---- Timers ------------------------------------------------------------------- */
 
-static int add_timer(sb_node_t *n, uint64_t first, uint64_t period, void (*callback)(void))
+static int add_timer(sb_node_t *n, uint64_t first, uint64_t period, sb_timer_fn callback, void *arg)
 {
   if (n->port.alarm == NULL || n->port.alarm_now == NULL || callback == NULL) {
     return -1;
@@ -305,6 +305,7 @@ static int add_timer(sb_node_t *n, uint64_t first, uint64_t period, void (*callb
       n->timers[i].period = period;
       n->timers[i].started = false;
       n->timers[i].callback = callback;
+      n->timers[i].arg = arg;
       __atomic_store_n(&n->timers[i].state, TIMER_REQUESTED, __ATOMIC_SEQ_CST);
       n->alarm_running = true;
       n->port.alarm_now(n->port.context);
@@ -314,17 +315,17 @@ static int add_timer(sb_node_t *n, uint64_t first, uint64_t period, void (*callb
   return -1;
 }
 
-int sb_timer_at(sb_node_t *n, uint64_t bus_ns, void (*callback)(void))
+int sb_timer_at(sb_node_t *n, uint64_t bus_ns, sb_timer_fn callback, void *arg)
 {
-  return add_timer(n, bus_ns, 0, callback);
+  return add_timer(n, bus_ns, 0, callback, arg);
 }
 
-int sb_timer_every(sb_node_t *n, uint64_t period_ns, uint64_t first_ns, void (*callback)(void))
+int sb_timer_every(sb_node_t *n, uint64_t period_ns, uint64_t first_ns, sb_timer_fn callback, void *arg)
 {
   if (period_ns == 0) {
     return -1;
   }
-  return add_timer(n, first_ns, period_ns, callback);
+  return add_timer(n, first_ns, period_ns, callback, arg);
 }
 
 void sb_timer_cancel(sb_node_t *n, int timer)
@@ -397,7 +398,8 @@ SB_RAM_CODE void sb_alarm(sb_node_t *n)
       break;
     }
     uint64_t at = n->timers[due].next;
-    void (*callback)(void) = n->timers[due].callback;
+    sb_timer_fn callback = n->timers[due].callback;
+    void *arg = n->timers[due].arg;
     n->timers[due].started = true;
     if (n->timers[due].period) {
       n->timers[due].next = after(at + n->timers[due].period, n->timers[due].period, now);
@@ -407,7 +409,7 @@ SB_RAM_CODE void sb_alarm(sb_node_t *n)
     uint32_t target = ticks_at(n, ticks, now, at);
     while ((int32_t)(raw_ticks(n) - target) < 0) {
     }
-    callback();
+    callback(at, arg);
   }
 
   for (int i = 0; i < SB_MAX_TIMERS; i++) {
