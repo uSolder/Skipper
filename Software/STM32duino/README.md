@@ -184,9 +184,83 @@ Under *File > Examples > Skipper*, using plain Arduino functions:
   pause the log from the Serial Monitor. Needs the STM32duino STM32SD library.
 * **SerialPorts**: connects UART header 1 to the Serial Monitor.
 
-## CAN: the SkipperCAN library
+## The Skipper bus: SkipperBus and SkipperBusCore
 
-`#include <SkipperCAN.h>` gives a `CAN` object for classic CAN and CAN-FD.
+Skipper bus modules talk the Skipper bus protocol over CAN FD: 500 kbit/s
+with a 5 Mbit/s data phase. A Skipper is the bus manager: it gives the modules their node
+IDs, starts them and watches their heartbeats. The bus needs a 120 ohm
+terminator at each end; Skipper has none on board.
+
+**SkipperBus** picks modules by the board ID printed on them:
+
+```cpp
+#include <SkipperBus.h>
+
+SkipperBusModule sensor(0x1234ABCD);    // board ID on the module
+volatile SensorData reading;
+
+void setup() {
+  sensor.receive(1, reading);           // the module's PDO 1 lands in reading
+  SkipperBus.begin();                   // find the modules, start them
+}
+
+void loop() {
+  if (sensor.online()) { ... reading ... }
+  sensor.write(0x2000, 1, threshold);   // write one of the module's values
+}
+```
+
+* Modules get node IDs 2, 3, 4 ... in the order they are declared. They
+  keep their ID in flash, so after the first start `begin()` takes about
+  0.3 s. Modules on the bus that aren't declared are left without an ID.
+* `sensor.send(1, value, 100)` sends `value` to the module's PDO 1 every
+  100 ms. `sensor.read(index, sub, value)` / `write(...)` wait for the
+  answer.
+* A module that reboots is started again automatically.
+* **ModuleList** prints the board ID of every module on the bus.
+
+**SkipperBusCore** is the protocol stack underneath, as a `Bus` object. Use it to make a Skipper a module itself, or for anything
+SkipperBus doesn't cover:
+
+```cpp
+Bus.transmitPDO(1, status, 100);    // send status every 100 ms
+Bus.receivePDO(1, led);             // led follows the manager
+Bus.entry(0x2001, 0, blinkMs);      // readable and writable over the bus
+Bus.begin();                        // node ID from the manager
+```
+
+* Manager: `beginManager()`, `start(node)`, `stop(node)`, `online(node)`,
+  `read(node, index, sub, value)`, `write(...)`, `readBytes()` /
+  `writeBytes()` for long data, `lssFind()` / `lssAssign()`.
+* Emergencies: `emergency(code, info)`, `clearEmergency()`, and
+  `emergencyAvailable()` / `readEmergency()` for those from other nodes.
+* Raw CAN on the IDs the protocol doesn't use (0x680-0x6DF and every 29-bit ID):
+  `send()`, `sendExtended()`, `available()`, `read()`.
+* `beginSniffer()` receives every frame on the bus.
+* Heartbeats and PDOs run from the 1 ms SysTick interrupt, so they keep
+  going during `delay()`. `receivePDO()` callbacks run there too: keep them
+  short.
+* The node ID and saved settings live in the last 8 KB of flash, which
+  sketches can't use (504 KB are left).
+* The core (`src/core`) is plain C with no HAL, and builds bare-metal for
+  module firmware; `src/port` has the STM32H5 driver.
+
+Examples: *SkipperBus* **ModuleManager** and **ModuleList**;
+*SkipperBusCore* **BusNode** (a Skipper as a module), **BusManager**
+and **BusSniffer**. For two boards, load BusNode on one and
+ModuleManager (with the first board's ID) on the other.
+
+The protocol details (CAN IDs, USDO, EMCY and LSS layouts, what the manager
+does at start) are in
+[libraries/SkipperBusCore/SKIPPER_BUS.md](libraries/SkipperBusCore/SKIPPER_BUS.md).
+
+SkipperCAN and SkipperBusCore both use the CAN controller: use one of them
+in a sketch, not both.
+
+## Raw CAN: the SkipperCAN library
+
+`#include <SkipperCAN.h>` gives a `CAN` object for classic CAN and CAN-FD,
+for buses other than the Skipper bus.
 The bus needs a 120 ohm terminator at each end; Skipper has none on board.
 
 ```cpp
@@ -239,6 +313,8 @@ platform.txt                platform name and version only
 variants/SKIPPER/           pin map, clock setup and linker script
 libraries/Skipper/          getting-started examples
 libraries/SkipperCAN/       CAN and CAN-FD library
+libraries/SkipperBusCore/   Skipper bus protocol stack; core builds bare-metal
+libraries/SkipperBus/       Skipper bus modules by board ID
 tools/package.py            builds the Boards Manager archive and index
 ```
 

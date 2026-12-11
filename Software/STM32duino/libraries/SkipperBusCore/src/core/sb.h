@@ -1,0 +1,435 @@
+/*
+ * Skipper bus core: the Skipper bus protocol over CAN FD.
+ *
+ * Plain C99, no HAL and no Arduino: the same files build in the Arduino
+ * library and in bare-metal module firmware. Everything hardware specific
+ * goes through sb_port_t (send a frame, a millisecond clock, settings
+ * storage). See port/sb_stm32h5.c for the STM32H5 FDCAN port.
+ *
+ * Usage, bare metal:
+ *   sb_init(&node, &port);
+ *   sb_set_identity(&node, vendor, product, revision, serial);
+ *   sb_add_entry(&node, 0x2000, 1, SB_RW, &value, sizeof(value), NULL);
+ *   sb_tpdo(&node, 1, &value, sizeof(value), 100);
+ *   sb_start(&node, 0);              // 0: node ID from storage / LSS
+ *   FDCAN interrupt:  sb_receive(&node, &frame);
+ *   every 1 ms:       sb_process(&node);
+ *
+ * The message layouts are documented in SKIPPER_BUS.md.
+ */
+#ifndef SB_H
+#define SB_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#if defined(__has_include)
+#if __has_include("sb_config.h")
+#include "sb_config.h"
+#endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- Sizes (define before including to change) ------------------------ */
+
+#ifndef SB_MAX_ENTRIES
+#define SB_MAX_ENTRIES 32      /* object dictionary entries added with sb_add_entry() */
+#endif
+#ifndef SB_MAX_PDO
+#define SB_MAX_PDO 4           /* transmit and receive PDOs, each */
+#endif
+#ifndef SB_RX_QUEUE
+#define SB_RX_QUEUE 32         /* received frames waiting for sb_process() */
+#endif
+#ifndef SB_TX_QUEUE
+#define SB_TX_QUEUE 16         /* frames waiting for room in the controller */
+#endif
+#ifndef SB_HEARTBEAT_WATCH
+#define SB_HEARTBEAT_WATCH 1   /* keep the state of every node on the bus */
+#endif
+
+/* ---- Skipper bus constants -------------------------------------------- */
+
+#define SB_VENDOR_ID_DEFAULT    0x55534F4CUL  /* placeholder vendor ID */
+#define SB_NOMINAL_BITRATE      500000UL
+#define SB_DATA_BITRATE         5000000UL
+#define SB_HEARTBEAT_MS         100           /* heartbeat period (1017h default) */
+#define SB_HEARTBEAT_TIMEOUT_MS 250           /* a node is lost after this long without one */
+#define SB_USDO_TIMEOUT_MS      100           /* per request */
+#define SB_LSS_TIMEOUT_MS       10            /* per LSS request */
+#define SB_MANAGER_ID           1
+#define SB_UNCONFIGURED         0xFF
+#define SB_ALL_NODES            0
+
+/* CAN IDs (11-bit). The protocol uses base frames only, so every 29-bit ID
+ * and the 11-bit block SB_COB_USER_FIRST..LAST are free for raw CAN. */
+#define SB_COB_NMT          0x000
+#define SB_COB_SYNC         0x080
+#define SB_COB_EMCY         0x080   /* + node ID */
+#define SB_COB_TIME         0x100
+#define SB_COB_TPDO(n)      (0x180 + 0x100 * ((n) - 1))   /* + node ID, n = 1..4 */
+#define SB_COB_RPDO(n)      (0x200 + 0x100 * ((n) - 1))   /* + node ID, n = 1..4 */
+#define SB_COB_USDO_SERVER  0x580   /* + server node ID: responses */
+#define SB_COB_USDO_CLIENT  0x600   /* + client node ID: requests */
+#define SB_COB_USER_FIRST   0x680
+#define SB_COB_USER_LAST    0x6DF
+#define SB_COB_HEARTBEAT    0x700   /* + node ID */
+#define SB_COB_LSS_RESPONSE 0x7E4
+#define SB_COB_LSS_REQUEST  0x7E5
+#define SB_COB_INVALID      0x80000000UL  /* bit 31 of a PDO COB-ID: PDO off */
+
+/* NMT states, as sent in the heartbeat. */
+#define SB_STATE_BOOTUP          0x00
+#define SB_STATE_STOPPED         0x04
+#define SB_STATE_OPERATIONAL     0x05
+#define SB_STATE_PRE_OPERATIONAL 0x7F
+#define SB_STATE_UNCONFIGURED    0xFE   /* no node ID yet: only LSS works */
+#define SB_STATE_OFFLINE         0xFF   /* remote node: no heartbeat */
+
+/* NMT commands. */
+#define SB_NMT_START             0x01
+#define SB_NMT_STOP              0x02
+#define SB_NMT_PRE_OPERATIONAL   0x80
+#define SB_NMT_RESET_NODE        0x81
+#define SB_NMT_RESET_COMMUNICATION 0x82
+
+/* Object dictionary access. */
+#define SB_RO     0x01
+#define SB_WO     0x02
+#define SB_RW     0x03
+#define SB_DOMAIN 0x04   /* variable length, up to the entry's size */
+
+/* USDO abort codes (one byte). */
+#define SB_ABORT_NONE            0x00
+#define SB_ABORT_GENERAL         0x10   /* unknown error */
+#define SB_ABORT_PROTOCOL        0x11   /* USDO protocol error */
+#define SB_ABORT_TIMEOUT         0x12
+#define SB_ABORT_COMMAND         0x13   /* unknown command */
+#define SB_ABORT_COUNTER         0x14   /* wrong segment counter */
+#define SB_ABORT_SIZE            0x15   /* wrong data size */
+#define SB_ABORT_OUT_OF_MEMORY   0x16
+#define SB_ABORT_DLC             0x1E   /* frame too short */
+#define SB_ABORT_SESSION         0x21   /* session ID wrong or unknown */
+#define SB_ABORT_WRITE_ONLY      0x31
+#define SB_ABORT_READ_ONLY       0x32
+#define SB_ABORT_NO_OBJECT       0x33
+#define SB_ABORT_NO_SUBINDEX     0x34
+#define SB_ABORT_HARDWARE        0x35
+#define SB_ABORT_LENGTH          0x36   /* length does not match */
+#define SB_ABORT_LENGTH_HIGH     0x37
+#define SB_ABORT_LENGTH_LOW      0x38
+#define SB_ABORT_VALUE           0x40   /* invalid value */
+#define SB_ABORT_STORE           0x60   /* cannot be stored */
+#define SB_ABORT_LOCAL           0x61
+#define SB_ABORT_STATE           0x62   /* not in the present state */
+#define SB_ABORT_BUSY            0x70
+
+/* Data types, as sent in USDO frames. */
+#define SB_TYPE_UNKNOWN          0x00
+#define SB_TYPE_BOOLEAN          0x01
+#define SB_TYPE_INTEGER8         0x02
+#define SB_TYPE_INTEGER16        0x03
+#define SB_TYPE_INTEGER32        0x04
+#define SB_TYPE_UNSIGNED8        0x05
+#define SB_TYPE_UNSIGNED16       0x06
+#define SB_TYPE_UNSIGNED32       0x07
+#define SB_TYPE_REAL32           0x08
+#define SB_TYPE_VISIBLE_STRING   0x09
+#define SB_TYPE_OCTET_STRING     0x0A
+#define SB_TYPE_DOMAIN           0x0F
+#define SB_TYPE_REAL64           0x11
+#define SB_TYPE_INTEGER64        0x15
+#define SB_TYPE_UNSIGNED64       0x1B
+
+/* EMCY error codes. */
+#define SB_EMCY_RESET            0x0000   /* no error left */
+#define SB_EMCY_GENERIC          0x1000
+#define SB_EMCY_CURRENT          0x2000
+#define SB_EMCY_VOLTAGE          0x3000
+#define SB_EMCY_TEMPERATURE      0x4000
+#define SB_EMCY_HARDWARE         0x5000
+#define SB_EMCY_SOFTWARE         0x6000
+#define SB_EMCY_MONITORING       0x8000
+#define SB_EMCY_RX_OVERFLOW      0x8110   /* received frames lost */
+#define SB_EMCY_ERROR_PASSIVE    0x8120
+#define SB_EMCY_HEARTBEAT        0x8130   /* a watched node stopped sending heartbeats */
+#define SB_EMCY_BUS_OFF_RECOVERED 0x8140
+#define SB_EMCY_ID_COLLISION     0x8150   /* another node sends heartbeats with our ID */
+#define SB_EMCY_USDO_COLLISION   0x8160   /* another node uses our ID for USDO */
+#define SB_EMCY_PDO_LENGTH       0x8210   /* RPDO shorter than expected, not used */
+#define SB_EMCY_PDO_TOO_LONG     0x8220   /* RPDO longer than expected */
+#define SB_EMCY_RPDO_TIMEOUT     0x8250
+#define SB_EMCY_HEARTBEAT_NODE(id) (0x8F00 + (id))   /* heartbeat lost from node id */
+#define SB_EMCY_DEVICE_SPECIFIC  0xFF00
+
+/* PDO transmission types (1400h/1800h sub 2). Only event driven ones so far. */
+#define SB_PDO_EVENT             0xFE
+#define SB_PDO_EVENT_PROFILE     0xFF
+
+/* ---- Types ------------------------------------------------------------- */
+
+typedef struct {
+  uint32_t id;
+  uint8_t length;     /* 0..64; frames go out padded to the next CAN FD size */
+  uint8_t extended;   /* 29-bit ID */
+  uint8_t data[64];
+} sb_frame_t;
+
+typedef struct sb_node sb_node_t;
+
+/* What the stack needs from the hardware. Only send and millis are required. */
+typedef struct {
+  void *context;
+  /* Queue a frame for sending. Return false if the controller is full. */
+  bool (*send)(void *context, const sb_frame_t *frame);
+  uint32_t (*millis)(void *context);
+  /* Settings storage (node ID, heartbeat, PDO IDs). */
+  bool (*save)(void *context, const void *data, uint16_t length);
+  bool (*load)(void *context, void *data, uint16_t length);
+  /* Critical section, if sb_process() runs in an interrupt. */
+  void (*lock)(void *context);
+  void (*unlock)(void *context);
+  /* Called while a blocking function (sb_read, sb_lss_*...) waits. */
+  void (*idle)(void *context);
+  /* NMT reset node. Without it, reset node acts as reset communication. */
+  void (*reset)(void *context);
+  /* true: blocking functions call sb_process() themselves while waiting
+   * (sb_process() runs in the main loop). false: an interrupt runs it. */
+  bool process_while_waiting;
+} sb_port_t;
+
+typedef struct {
+  uint16_t index;
+  uint8_t sub;
+  uint8_t access;
+  uint16_t size;
+  uint16_t length;          /* current length (SB_DOMAIN entries) */
+  uint8_t type;             /* SB_TYPE_..., for USDO replies */
+  volatile void *data;
+  void (*on_write)(void);   /* after a USDO write completes */
+} sb_entry_t;
+
+typedef struct {
+  uint32_t cob_id;          /* 0: predefined ID from the node ID */
+  uint32_t cob_default;     /* as set by the application */
+  volatile void *data;
+  uint8_t size;
+  uint8_t used;
+  uint16_t interval;        /* TPDO: ms between sends, 0 = only sb_tpdo_send() */
+  uint16_t interval_default;/* as set by the application */
+  uint16_t inhibit;         /* TPDO: least time between sends, in 100 us */
+  uint8_t type;             /* transmission type (sub 2) */
+  uint8_t sync_start;       /* TPDO sub 6, kept for later */
+  uint8_t length_error;     /* RPDO: length EMCY sent */
+  uint32_t last;
+  uint32_t last_sent;
+  volatile uint8_t send_now;
+  void (*callback)(void);   /* RPDO: after new data arrived (in sb_process) */
+  volatile uint8_t updated;
+  volatile uint8_t seen;
+  volatile uint32_t last_rx;
+} sb_pdo_t;
+
+typedef struct {
+  uint16_t code;            /* SB_EMCY_RESET (0): the sender has no error left */
+  uint8_t error_register;   /* 1001h of the sender */
+  uint8_t logical_device;
+  uint16_t spec;            /* document that defines the code (1301) */
+  uint8_t status;
+  uint8_t info[5];          /* device specific (sb_emcy() puts 32 bits in 0-3) */
+  uint32_t ms;              /* time of day: ms after midnight ... */
+  uint16_t days;            /* ... and days since 1984-01-01 (uptime until the bus has TIME) */
+} sb_emcy_t;
+
+/* Stored settings. Saved by LSS store and by writing 'save' to 1010h:1. */
+typedef struct {
+  uint32_t magic;
+  uint8_t node_id;
+  uint8_t reserved;
+  uint16_t heartbeat_ms;
+  uint32_t tpdo_cob[SB_MAX_PDO];
+  uint32_t rpdo_cob[SB_MAX_PDO];
+  uint16_t tpdo_interval[SB_MAX_PDO];
+  uint16_t tpdo_inhibit[SB_MAX_PDO];
+  uint8_t tpdo_type[SB_MAX_PDO];
+  uint8_t tpdo_sync_start[SB_MAX_PDO];
+  uint8_t rpdo_type[SB_MAX_PDO];
+  uint32_t crc;
+} sb_store_t;
+
+struct sb_node {
+  sb_port_t port;
+
+  /* Identity (1018h): vendor, product code, revision, serial number. */
+  uint32_t identity[4];
+  uint32_t device_type;     /* 1000h */
+
+  volatile uint8_t node_id;
+  uint8_t pending_id;       /* LSS: becomes node_id at reset communication */
+  uint8_t fixed_id;         /* nonzero: set by the application, no LSS */
+  volatile uint8_t state;
+  bool auto_start;          /* go operational without NMT start */
+  bool sniffer;             /* receive everything, send nothing on its own */
+  bool started;
+  uint8_t error_register;
+  bool collision_reported;
+  uint16_t heartbeat_ms;
+  uint16_t heartbeat_default;
+  uint32_t heartbeat_last;
+
+  sb_entry_t entries[SB_MAX_ENTRIES];
+  uint8_t entry_count;
+  sb_pdo_t tpdo[SB_MAX_PDO];
+  sb_pdo_t rpdo[SB_MAX_PDO];
+
+  sb_store_t stored;
+  bool stored_valid;
+
+  /* Queues. */
+  sb_frame_t rx[SB_RX_QUEUE];
+  volatile uint16_t rx_head, rx_tail;
+  volatile uint32_t rx_dropped;
+  bool rx_overflow_reported;
+  sb_frame_t tx[SB_TX_QUEUE];
+  uint16_t tx_head, tx_tail;
+
+#if SB_HEARTBEAT_WATCH
+  volatile uint8_t remote_state[128];
+  volatile uint32_t remote_last[128];
+#endif
+
+  /* USDO server: one segmented transfer at a time. */
+  struct {
+    uint8_t active;           /* 0, 'D' download or 'U' upload */
+    uint8_t client, session, sub;
+    uint16_t index;
+    uint8_t counter;          /* expected next segment counter */
+    bool counter_set;
+    uint32_t total, offset;
+    sb_entry_t *entry;
+    uint32_t last;            /* ms of the last frame */
+  } server;
+
+  /* USDO client: one transfer at a time. */
+  struct {
+    volatile uint8_t state;   /* 0 idle, 1 busy, 2 done, 3 failed */
+    bool upload;
+    uint8_t target, session, sub;
+    uint16_t index;
+    uint8_t step;             /* which reply is expected */
+    uint8_t type;             /* data type sent with a write */
+    uint8_t counter;
+    uint8_t *buffer;
+    uint32_t capacity, total, offset;
+    volatile uint8_t abort;
+    uint32_t sent;
+  } client;
+
+  /* LSS slave. */
+  struct {
+    bool enabled;
+    bool configuration;
+    uint8_t selective;        /* how many of the 4 selective parts matched */
+    uint8_t fastscan_pos;
+  } lss;
+
+  /* LSS manager: responses to the last request. */
+  struct {
+    volatile uint8_t expect;
+    volatile uint8_t count;
+    uint8_t data[8];
+  } lss_reply;
+
+  /* Callbacks, all called from sb_process(). */
+  void (*on_state)(sb_node_t *node, uint8_t state);                 /* own NMT state */
+  void (*on_remote_state)(sb_node_t *node, uint8_t id, uint8_t state);
+  void (*on_emcy)(sb_node_t *node, uint8_t id, const sb_emcy_t *emcy);
+  void (*on_frame)(sb_node_t *node, const sb_frame_t *frame);       /* raw CAN / sniffer */
+  void *user;
+};
+
+/* ---- Node ---------------------------------------------------------------- */
+
+void sb_init(sb_node_t *node, const sb_port_t *port);
+void sb_set_identity(sb_node_t *node, uint32_t vendor, uint32_t product, uint32_t revision, uint32_t serial);
+bool sb_add_entry(sb_node_t *node, uint16_t index, uint8_t sub, uint8_t access,
+                  volatile void *data, uint16_t size, void (*on_write)(void));
+sb_entry_t *sb_find_entry(sb_node_t *node, uint16_t index, uint8_t sub);
+/* The data type a read reports. sb_add_entry() picks one from the size
+ * (UNSIGNED8/16/32/64, DOMAIN, OCTET_STRING); change it for signed or
+ * float values. */
+bool sb_entry_type(sb_node_t *node, uint16_t index, uint8_t sub, uint8_t type);
+
+/* PDOs, number 1..SB_MAX_PDO, static mapping: one block of memory each. */
+bool sb_tpdo(sb_node_t *node, uint8_t number, volatile void *data, uint8_t size, uint16_t interval_ms);
+bool sb_rpdo(sb_node_t *node, uint8_t number, volatile void *data, uint8_t size, void (*callback)(void));
+bool sb_set_pdo_cob(sb_node_t *node, bool transmit, uint8_t number, uint32_t cob_id);
+uint32_t sb_pdo_cob(sb_node_t *node, bool transmit, uint8_t number);
+bool sb_tpdo_send(sb_node_t *node, uint8_t number);
+
+/* Start. id 1..127 fixes the node ID (no LSS); 0 uses the stored ID, or
+ * waits unconfigured for the LSS manager. */
+void sb_start(sb_node_t *node, uint8_t id);
+void sb_start_sniffer(sb_node_t *node);
+void sb_receive(sb_node_t *node, const sb_frame_t *frame);   /* from the CAN interrupt */
+void sb_process(sb_node_t *node);                            /* every ~1 ms */
+void sb_reset_communication(sb_node_t *node);
+
+/* Send an emergency (error register bit 0 set), or the reset message
+ * (code 0, error register 0) when the error is gone. */
+bool sb_emcy(sb_node_t *node, uint16_t code, uint32_t info);
+bool sb_emcy_clear(sb_node_t *node, uint32_t info);
+bool sb_save(sb_node_t *node);
+bool sb_send(sb_node_t *node, const sb_frame_t *frame);      /* raw CAN: user IDs only */
+
+/* ---- Manager ------------------------------------------------------------- */
+
+bool sb_nmt(sb_node_t *node, uint8_t command, uint8_t target);
+uint8_t sb_remote_state(sb_node_t *node, uint8_t id);
+
+/* USDO client. Return an abort code, SB_ABORT_NONE on success. Blocking.
+ * type: SB_TYPE_... of the value written, SB_TYPE_UNKNOWN if not known. */
+uint8_t sb_read(sb_node_t *node, uint8_t target, uint16_t index, uint8_t sub,
+                void *buffer, uint32_t capacity, uint32_t *length);
+uint8_t sb_write(sb_node_t *node, uint8_t target, uint16_t index, uint8_t sub,
+                 const void *data, uint32_t length, uint8_t type);
+
+/* LSS manager. Blocking. */
+bool sb_lss_switch_global(sb_node_t *node, bool configuration);
+bool sb_lss_switch_selective(sb_node_t *node, const uint32_t identity[4]);
+int sb_lss_set_node_id(sb_node_t *node, uint8_t id);       /* 0 ok, >0 error code, -1 no answer */
+int sb_lss_store(sb_node_t *node);                         /* 0 ok, >0 error code, -1 no answer */
+bool sb_lss_inquire(sb_node_t *node, uint8_t command, uint32_t *value);
+/* Find one unconfigured node; it is left in LSS configuration state. */
+bool sb_lss_fastscan(sb_node_t *node, uint32_t identity[4]);
+
+/* Wait, keeping the stack running. */
+void sb_wait(sb_node_t *node, uint32_t ms);
+
+/* ---- Skipper bus manager --------------------------------------------------- */
+
+typedef struct {
+  uint32_t board_id;        /* 1018h:4, printed on the module */
+  uint32_t identity[4];     /* filled in once found */
+  uint8_t node_id;          /* assigned: 2, 3, ... in declaration order */
+  bool found;
+} sb_bus_module_t;
+
+/* Give the declared modules node IDs 2, 3, ... (in order) over LSS, leave
+ * every other node unconfigured, and start the declared ones. Returns the
+ * number of declared modules found. */
+int sb_bus_assign(sb_node_t *manager, sb_bus_module_t *modules, int count);
+
+/* ---- Helpers --------------------------------------------------------------- */
+
+uint8_t sb_dlc_length(uint8_t length);   /* CAN FD frame size for a payload */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

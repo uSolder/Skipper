@@ -25,6 +25,8 @@
   #error "SkipperCAN needs the 'uSolder Skipper' board selected."
 #endif
 
+#ifndef SKIPPER_CAN_MESSAGE
+#define SKIPPER_CAN_MESSAGE
 struct CanMessage {
   uint32_t id = 0;         // 11-bit (standard) or 29-bit (extended) ID
   bool extended = false;   // true for a 29-bit ID
@@ -32,6 +34,7 @@ struct CanMessage {
   uint8_t length = 0;      // number of data bytes: 0-8, or up to 64 for CAN-FD
   uint8_t data[64] = {};
 };
+#endif
 
 class SkipperCAN {
 public:
