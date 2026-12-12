@@ -9,8 +9,9 @@
  *     SkipperBus.begin();                   // find the modules, start them
  *   }
  *
- * Modules get node IDs 2, 3, 4 ... in the order they are declared. Modules
- * on the bus that aren't declared are left without a node ID.
+ * Every board claims its own node ID (2-127); SkipperBus finds the declared
+ * modules by board ID, whatever ID they have. Modules on the bus that
+ * aren't declared run as they are; SkipperBus leaves them alone.
  *
  * Built on SkipperBusCore; Bus.* is there for anything not covered.
  */
@@ -21,13 +22,11 @@
 // ---- Skipper bus profile -----------------------------------------------------
 
 #define SKIPPER_BUS_VENDOR_ID       SB_VENDOR_ID_DEFAULT   // placeholder vendor ID
-#define SKIPPER_BUS_NOMINAL_BITRATE SB_NOMINAL_BITRATE      // 500 kbit/s
-#define SKIPPER_BUS_DATA_BITRATE    SB_DATA_BITRATE         // 5 Mbit/s
 #define SKIPPER_BUS_HEARTBEAT_MS    SB_HEARTBEAT_MS         // 100 ms
 #define SKIPPER_BUS_OBJECTS_FIRST   0x2000                  // module objects
 #define SKIPPER_BUS_OBJECTS_LAST    0x5FFF
 #define SKIPPER_BUS_MANAGER_ID      SB_MANAGER_ID           // the Skipper running SkipperBus
-#define SKIPPER_BUS_FIRST_MODULE_ID 2
+#define SKIPPER_BUS_FIRST_MODULE_ID SB_FIRST_CLAIM_ID       // modules claim 2-127
 #define SKIPPER_BUS_MAX_MODULES     32
 
 class SkipperBusModule {
@@ -35,8 +34,8 @@ public:
   explicit SkipperBusModule(uint32_t boardId);
 
   uint32_t boardId() const { return info.board_id; }
-  bool found() const { return info.found; }            // found by SkipperBus.begin()
-  uint8_t nodeId() const { return info.found ? info.node_id : 0; }
+  bool found() const { return info.found; }            // on the bus
+  uint8_t nodeId() const { return info.found ? info.node_id : 0; }   // the ID it claimed
   bool online() const;                                  // heartbeat seen lately
   uint32_t vendorId() const { return info.identity[0]; }
   uint32_t productCode() const { return info.identity[1]; }
@@ -96,9 +95,12 @@ private:
 
 class SkipperBusClass {
 public:
-  // Start as the bus manager, give the declared modules their node IDs and
-  // start them. Returns how many were found. Takes about 0.3 s when every
-  // module already has its ID, longer when IDs have to be handed out.
+  // Start as the bus manager, find the declared modules by board ID and
+  // start them. Returns how many were found. Takes as long as finding the
+  // bit rate and hearing the slowest module: about half a second when the
+  // bus is running, up to about 3 s when everything starts together.
+  // Modules that turn up later, or move to another node ID, are found and
+  // started then. Bus.setBusRate() moves the bus to another bit rate.
   int begin();
 
   int moduleCount() { return count; }
@@ -107,6 +109,7 @@ public:
   // Internal.
   void add(SkipperBusModule *module);
   uint8_t takeSlot(bool transmit);
+  static void nodeState(uint8_t id, uint8_t state);
 
 private:
   SkipperBusModule *first = nullptr;

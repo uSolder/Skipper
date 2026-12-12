@@ -34,6 +34,13 @@ void sb_usdo_client_receive(sb_node_t *n, const sb_frame_t *f);
 void sb_usdo_poll(sb_node_t *n);
 void sb_lss_slave_receive(sb_node_t *n, const sb_frame_t *f);
 void sb_lss_manager_receive(sb_node_t *n, const sb_frame_t *f);
+/* Bit rate: set the controller up at start; true while searching. Each
+ * ms: true while searching (nothing but bus time runs then). */
+bool sb_rate_start(sb_node_t *n);
+bool sb_rate_poll(sb_node_t *n);
+void sb_rate_receive(sb_node_t *n, const sb_frame_t *f);
+uint32_t sb_random(sb_node_t *n);
+void sb_heartbeat_now(sb_node_t *n);
 void sb_time_init(sb_node_t *n);
 void sb_time_poll(sb_node_t *n);
 void sb_time_sync_receive(sb_node_t *n, const sb_frame_t *f);

@@ -90,15 +90,11 @@ void SkipperBusCore::autoStart(bool on)
   node.auto_start = on;
 }
 
-void SkipperBusCore::bitRates(uint32_t nominal, uint32_t data)
-{
-  nominalRate = nominal;
-  dataRate = data;
-}
-
 // ---- Start -----------------------------------------------------------------------
 
-bool SkipperBusCore::startController(bool monitor)
+// The core starts the controller in sb_start(): at bitRate (an index into
+// sb_bitrates), or -1 after searching for the bus's rate.
+void SkipperBusCore::startController(int bitRate)
 {
   init();
   end();
@@ -107,33 +103,32 @@ bool SkipperBusCore::startController(bool monitor)
   }
   uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();   // TIM5 runs at twice PCLK1 if APB1 is divided
   node.port.ticks_hz = pclk1 == HAL_RCC_GetHCLKFreq() ? pclk1 : 2 * pclk1;
-  sb_time_producer(&node, false);   // beginManager() turns it on
+  node.time.producer = false;
   __HAL_RCC_FDCAN_CLK_ENABLE();
   pinmap_pinout(digitalPinToPinName(PIN_CAN_TX), PinMap_CAN_TD);
   pinmap_pinout(digitalPinToPinName(PIN_CAN_RX), PinMap_CAN_RD);
-  uint32_t clock = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_FDCAN);
-  bool ok = monitor ? sb_h5_begin_monitor(&node, clock, nominalRate, dataRate)
-                    : sb_h5_begin(&node, clock, nominalRate, dataRate);
-  running = ok;
-  return ok;
+  sb_h5_begin(&node, HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_FDCAN));
+  sb_set_bitrate(&node, bitRate);
+  running = true;
 }
 
 bool SkipperBusCore::begin()
 {
-  if (!startController(false)) {
-    return false;
-  }
+  startController(-1);
   sb_start(&node, 0);
+  applyTimeSource();
   processing = true;
   return true;
 }
 
 bool SkipperBusCore::begin(uint8_t nodeId)
 {
-  if (nodeId < 1 || nodeId > 127 || !startController(false)) {
+  if (nodeId < 1 || nodeId > 127) {
     return false;
   }
+  startController(-1);
   sb_start(&node, nodeId);
+  applyTimeSource();
   processing = true;
   return true;
 }
@@ -142,19 +137,29 @@ bool SkipperBusCore::beginManager()
 {
   init();
   node.auto_start = true;
-  if (!begin(SB_MANAGER_ID)) {
+  startController(-1);   // finds the bus's rate like every other node
+  sb_start(&node, SB_MANAGER_ID);
+  if (!timeSourceSet) {
+    timePriority = SB_TIME_PRIORITY_MANAGER;   // SYNC and bus time unless a better clock is there
+  }
+  applyTimeSource();
+  processing = true;
+  return true;
+}
+
+bool SkipperBusCore::setBusRate(uint32_t nominal, uint32_t data)
+{
+  int index = sb_bitrate_find(nominal, data);
+  if (!running || index < 0) {
     return false;
   }
-  sb_time_producer(&node, true);   // SYNC and bus time
-  return true;
+  return sb_bitrate_request(&node, index);
 }
 
 bool SkipperBusCore::beginSniffer(bool acknowledge)
 {
-  if (!startController(!acknowledge)) {
-    return false;
-  }
-  sb_start_sniffer(&node);
+  startController(-1);
+  sb_start_sniffer(&node, !acknowledge);
   processing = true;
   return true;
 }
@@ -182,6 +187,52 @@ uint64_t SkipperBusCore::nanos()
 bool SkipperBusCore::timeSynced()
 {
   return sb_time_synced(&node);
+}
+
+static void on_time_step(sb_node_t *, int64_t step)
+{
+  Bus.handleTimeStep(step);
+}
+
+void SkipperBusCore::handleTimeStep(int64_t step)
+{
+  if (timeStepCallback != nullptr) {
+    timeStepCallback(step / 1000);
+  }
+}
+
+void SkipperBusCore::applyTimeSource()
+{
+  node.on_time_step = on_time_step;
+  sb_time_source(&node, timePriority, timeClass, timeAccuracy);
+}
+
+void SkipperBusCore::timeSource(uint8_t priority, uint8_t clockClass, float ppm)
+{
+  init();
+  timeSourceSet = true;
+  timePriority = priority;
+  timeClass = clockClass;
+  float accuracy = ppm * 100.0f + 0.5f;
+  timeAccuracy = accuracy < 0 ? 0 : accuracy > 65535.0f ? 65535 : (uint16_t)accuracy;
+  if (running) {
+    applyTimeSource();
+  }
+}
+
+bool SkipperBusCore::timeProducer()
+{
+  return sb_time_producing(&node);
+}
+
+bool SkipperBusCore::setTime(uint64_t busMicros)
+{
+  return sb_time_set(&node, busMicros * 1000u);
+}
+
+void SkipperBusCore::onTimeStep(void (*callback)(int64_t step))
+{
+  timeStepCallback = callback;
 }
 
 uint32_t SkipperBusCore::timeSinceSync()
@@ -232,6 +283,18 @@ uint8_t SkipperBusCore::state()
 bool SkipperBusCore::operational()
 {
   return node.state == SB_STATE_OPERATIONAL;
+}
+
+uint32_t SkipperBusCore::bitRate()
+{
+  int index = sb_bitrate(&node);
+  return running && index >= 0 ? sb_bitrates[index].nominal : 0;
+}
+
+uint32_t SkipperBusCore::dataBitRate()
+{
+  int index = sb_bitrate(&node);
+  return running && index >= 0 ? sb_bitrates[index].data : 0;
 }
 
 // ---- PDOs ----------------------------------------------------------------------------
@@ -366,8 +429,30 @@ void SkipperBusCore::keepStarted(uint8_t target, bool on)
   }
 }
 
+uint8_t SkipperBusCore::findNode(uint32_t serial)
+{
+  return sb_find_node(&node, serial);
+}
+
+uint32_t SkipperBusCore::nodeSerial(uint8_t target)
+{
+  if (target == node.node_id) {
+    return node.identity[3];
+  }
+  return target >= 1 && target <= 127 && sb_remote_state(&node, target) != SB_STATE_OFFLINE
+           ? node.remote_serial[target] : 0;
+}
+
+void SkipperBusCore::onNodeState(void (*callback)(uint8_t node, uint8_t state))
+{
+  nodeStateCallback = callback;
+}
+
 void SkipperBusCore::handleRemoteState(uint8_t id, uint8_t state)
 {
+  if (nodeStateCallback != nullptr) {
+    nodeStateCallback(id, state);   // first: it may ask for keepStarted()
+  }
   if (state == SB_STATE_BOOTUP && (restart[id / 32] & (1UL << (id % 32)))) {
     sb_nmt(&node, SB_NMT_START, id);
   }
@@ -389,22 +474,6 @@ bool SkipperBusCore::writeBytes(uint8_t target, uint16_t index, uint8_t sub, con
 uint8_t SkipperBusCore::lastError()
 {
   return lastAbort;
-}
-
-bool SkipperBusCore::lssFind(uint32_t identity[4])
-{
-  if (sb_lss_fastscan(&node, identity)) {
-    return true;
-  }
-  sb_lss_switch_global(&node, false);   // let go of a half-found node
-  return false;
-}
-
-bool SkipperBusCore::lssAssign(uint8_t nodeId)
-{
-  bool ok = sb_lss_set_node_id(&node, nodeId) == 0 && sb_lss_store(&node) == 0;
-  sb_lss_switch_global(&node, false);   // the module takes the ID now
-  return ok;
 }
 
 // ---- Raw CAN -------------------------------------------------------------------------------

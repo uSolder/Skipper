@@ -1,13 +1,18 @@
 /*
  * Skipper bus core: bus time, and timers at bus times.
  *
- * The producer (the manager) sends SYNC (080h, no data) every 1006h and
- * notes when each one left the controller. Straight after, it sends its
- * time of that moment on 480h + its node ID:
+ * The producer sends SYNC (080h, no data) every 1006h and notes when each
+ * one left the controller. Straight after, it sends its time of that moment
+ * on 481h:
  *
- *   0-3  bus time in us, low 32 bits (1013h)
- *   4-5  ns past that us (0-999)
- *   6-7  bus time in us, bits 32-47 (so it never wraps between boards)
+ *   0-3   bus time in us, low 32 bits (1013h)
+ *   4-5   ns past that us (0-999)
+ *   6-7   bus time in us, bits 32-47 (so it never wraps between boards)
+ *   8-15  the producer's quality as a time source (lower is better)
+ *   16    epoch: how many times the producer set the bus time
+ *
+ * Which node produces is elected: see sb_time_source() in sb.h. Every node
+ * hears every time frame, so each knows the best producer around.
  *
  * Every other node notes when the SYNC arrived on its own clock. When the
  * time follows, it compares the two and steers its bus clock: a step the
@@ -111,22 +116,123 @@ static void start_clock(sb_node_t *n)
 
 void sb_time_init(sb_node_t *n)
 {
+  n->time.priority = SB_TIME_PRIORITY_NEVER;
   n->time.period_us = SB_SYNC_PERIOD_US;
   n->time.cob = SB_COB_BUS_TIME;
   n->time.rx_offset_ns = SB_TIME_RX_OFFSET_NS;
   start_clock(n);
 }
 
-/* ---- Producer -------------------------------------------------------------- */
+/* ---- Election ---------------------------------------------------------------- */
 
-void sb_time_producer(sb_node_t *n, bool on)
+uint64_t sb_time_quality(sb_node_t *n)
 {
-  sb_lock(n);
+  return ((uint64_t)n->time.priority << 56) | ((uint64_t)n->time.clock_class << 48)
+         | ((uint64_t)n->time.accuracy << 32) | n->identity[3];
+}
+
+static bool source(sb_node_t *n)
+{
+  return n->time.priority != SB_TIME_PRIORITY_NEVER;
+}
+
+static uint32_t elect_ms(sb_node_t *n)
+{
+  uint32_t period = n->time.period_us / 1000u;
+  return SB_TIME_ELECT_SYNCS * (period ? period : 100u);
+}
+
+static void produce(sb_node_t *n, bool on)
+{
+  if (n->time.producer && !on) {
+    /* Our time was the bus time, and the next producer carries it on:
+     * follow it from here without a step. */
+    n->time.synced = true;
+    n->time.last_ms = sb_now(n);
+  }
   n->time.producer = on;
   n->time.rx_pending = 0;
   n->time.tx_pending = 0;
   n->time.sync_last = sb_now(n) - n->time.period_us / 1000u;   /* first SYNC now */
+  n->time.candidate_since = sb_now(n);
+}
+
+void sb_time_source(sb_node_t *n, uint8_t priority, uint8_t clock_class, uint16_t accuracy)
+{
+  sb_lock(n);
+  n->time.priority = priority;
+  n->time.clock_class = clock_class;
+  n->time.accuracy = accuracy;
+  if (!source(n)) {
+    produce(n, false);
+  } else if (!n->time.producer) {
+    n->time.candidate_since = sb_now(n);
+  }
   sb_unlock(n);
+}
+
+void sb_time_producer(sb_node_t *n, bool on)
+{
+  sb_lock(n);
+  if (!on) {
+    n->time.priority = SB_TIME_PRIORITY_NEVER;
+  } else if (!source(n)) {
+    n->time.priority = SB_TIME_PRIORITY_MANAGER;
+    n->time.clock_class = SB_CLOCK_CRYSTAL;
+    n->time.accuracy = 2000;   /* 20 ppm */
+  }
+  produce(n, on);
+  sb_unlock(n);
+}
+
+bool sb_time_producing(sb_node_t *n)
+{
+  return n->time.producer;
+}
+
+/* A source that isn't producing: start if no better one is around. */
+static void elect(sb_node_t *n)
+{
+  if (!source(n) || n->time.producer || n->state == SB_STATE_STOPPED || n->sniffer || n->rate.searching
+      || n->node_id < 1 || n->node_id > 127) {
+    return;
+  }
+  uint32_t now = sb_now(n), wait = elect_ms(n);
+  if (now - n->time.candidate_since < wait) {
+    return;   /* still listening */
+  }
+  if (n->time.heard_better && now - n->time.better_ms < wait) {
+    return;   /* a better one is producing */
+  }
+  if (n->time.heard_worse && now - n->time.worse_ms < wait
+      && now - n->time.candidate_since < SB_TIME_TAKEOVER_MS) {
+    return;   /* a worse one is producing: take over, but not in a hurry */
+  }
+  sb_lock(n);
+  produce(n, true);
+  sb_unlock(n);
+}
+
+/* ---- Producer -------------------------------------------------------------- */
+
+bool sb_time_set(sb_node_t *n, uint64_t bus_ns)
+{
+  if (!n->time.producer) {
+    return false;
+  }
+  sb_lock(n);
+  uint32_t t = raw_ticks(n);
+  int64_t step = (int64_t)(bus_ns - bus_at(n, t));
+  publish(n, t, bus_ns, n->time.map[n->time.current].rate);
+  n->time.epoch++;   /* the others step with us at the next SYNC */
+  n->time.steps++;
+  n->time_stepped = true;
+  sb_unlock(n);
+  alarm_now(n);
+  if (n->on_time_step) {
+    n->on_time_step(n, step);
+  }
+  return true;
 }
 
 void sb_transmitted(sb_node_t *n, uint32_t stamp)
@@ -149,6 +255,7 @@ void sb_time_poll(sb_node_t *n)
   }
   sb_unlock(n);
 
+  elect(n);
   if (!n->time.producer || n->state == SB_STATE_STOPPED || n->sniffer) {
     return;
   }
@@ -167,10 +274,14 @@ void sb_time_poll(sb_node_t *n)
     n->time.tx_pending = 0;
     sb_frame_t f;
     uint64_t us = bus / 1000u;
-    sb_frame_init(&f, n->time.cob, 8);
+    uint64_t quality = sb_time_quality(n);
+    sb_frame_init(&f, n->time.cob, SB_TIME_LENGTH);
     sb_put32(&f.data[0], (uint32_t)us);
     sb_put16(&f.data[4], (uint16_t)(bus % 1000u));
     sb_put16(&f.data[6], (uint16_t)(us >> 32));
+    sb_put32(&f.data[8], (uint32_t)quality);
+    sb_put32(&f.data[12], (uint32_t)(quality >> 32));
+    f.data[16] = n->time.epoch;
     sb_queue(n, &f);
   }
 }
@@ -185,12 +296,14 @@ void sb_time_sync_receive(sb_node_t *n, const sb_frame_t *f)
   n->time.rx_ms = sb_now(n);
 }
 
-static void steer(sb_node_t *n, uint32_t ticks, uint64_t bus, uint64_t predicted)
+/* force: the producer set the time (a new epoch): step, however small. */
+static void steer(sb_node_t *n, uint32_t ticks, uint64_t bus, uint64_t predicted, bool force)
 {
   int64_t error = (int64_t)(bus - predicted);
-  if (!n->time.synced || error > STEP_NS || error < -STEP_NS) {
+  if (!n->time.synced || force || error > STEP_NS || error < -STEP_NS) {
     uint32_t span = ticks - n->time.previous_ticks;
-    if (n->time.have_previous && span > 0 && span < 2u * n->time.hz) {
+    /* Across a set time the two SYNCs say nothing about our rate. */
+    if (!force && n->time.have_previous && span > 0 && span < 2u * n->time.hz) {
       /* Two SYNCs apart: how fast our clock runs against the bus. */
       int64_t nominal = (int64_t)scale(span, n->time.rate_nominal);
       int64_t actual = (int64_t)(bus - n->time.previous_bus);
@@ -201,6 +314,8 @@ static void steer(sb_node_t *n, uint32_t ticks, uint64_t bus, uint64_t predicted
     publish(n, ticks, bus, rate_with(n, n->time.freq));
     n->time.steps++;
     n->time_stepped = true;
+    n->time.step_pending = true;
+    n->time.step_ns = error;
   } else {
     int64_t span = (int64_t)(bus - n->time.previous_bus);
     if (span < 1000000LL || span > 2000000000LL) {
@@ -223,7 +338,46 @@ static void steer(sb_node_t *n, uint32_t ticks, uint64_t bus, uint64_t predicted
 
 void sb_time_receive(sb_node_t *n, const sb_frame_t *f)
 {
-  if (n->time.producer || !n->time.rx_pending || f->length < 4) {
+  if (f->length < 4) {
+    return;
+  }
+  /* Who sent it: without a quality, the worst there is. */
+  uint64_t quality = UINT64_MAX;
+  uint8_t epoch = n->time.epoch;
+  if (f->length >= SB_TIME_LENGTH) {
+    quality = sb_get32(&f->data[8]) | ((uint64_t)sb_get32(&f->data[12]) << 32);
+    epoch = f->data[16];
+  }
+  uint32_t now = sb_now(n);
+  if (source(n)) {
+    uint64_t ours = sb_time_quality(n);
+    if (quality < ours) {
+      n->time.heard_better = true;
+      n->time.better_ms = now;
+      if (n->time.producer) {
+        sb_lock(n);
+        produce(n, false);   /* a better clock: follow it */
+        sb_unlock(n);
+        return;
+      }
+    } else if (quality > ours) {
+      n->time.heard_worse = true;
+      n->time.worse_ms = now;
+    }
+  }
+  if (n->time.producer) {
+    return;
+  }
+  /* Follow the best producer; a worse one only once the best has gone. */
+  if (n->time.has_source && quality > n->time.source && now - n->time.source_ms < elect_ms(n)) {
+    n->time.rx_pending = 0;
+    return;
+  }
+  n->time.has_source = true;
+  n->time.source = quality;
+  n->time.source_ms = now;
+
+  if (!n->time.rx_pending) {
     return;
   }
   n->time.rx_pending = 0;
@@ -248,8 +402,16 @@ void sb_time_receive(sb_node_t *n, const sb_frame_t *f)
     full_us = (uint64_t)((int64_t)predicted_us + (int32_t)(us - (uint32_t)predicted_us));
   }
   uint64_t bus = full_us * 1000u + ns + (uint64_t)(int64_t)n->time.rx_offset_ns;
-  steer(n, ticks, bus, predicted);
+  bool set = n->time.epoch_known && epoch != n->time.epoch;
+  n->time.epoch = epoch;
+  n->time.epoch_known = true;
+  steer(n, ticks, bus, predicted, set);
+  bool stepped = n->time.step_pending;
+  n->time.step_pending = false;
   sb_unlock(n);
+  if (stepped && n->on_time_step) {
+    n->on_time_step(n, n->time.step_ns);
+  }
 }
 
 /* ---- Reading ----------------------------------------------------------------- */

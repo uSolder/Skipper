@@ -130,7 +130,7 @@ void sb_lss_slave_receive(sb_node_t *n, const sb_frame_t *f)
     }
     break;
   case LSS_CONFIGURE_BIT_TIMING:
-    reply(n, LSS_CONFIGURE_BIT_TIMING, 1, 0);   /* fixed by the Skipper bus */
+    reply(n, LSS_CONFIGURE_BIT_TIMING, 1, 0);   /* nodes find the manager's rate by listening */
     break;
   case LSS_STORE:
     if (n->port.save == NULL) {

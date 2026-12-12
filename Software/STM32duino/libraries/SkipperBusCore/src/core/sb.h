@@ -58,14 +58,40 @@ extern "C" {
 /* ---- Skipper bus constants -------------------------------------------- */
 
 #define SB_VENDOR_ID_DEFAULT    0x55534F4CUL  /* placeholder vendor ID */
-#define SB_NOMINAL_BITRATE      500000UL
-#define SB_DATA_BITRATE         5000000UL
+#define SB_NOMINAL_BITRATE      100000UL      /* the default bit rates, sb_bitrates[0]: slow, */
+#define SB_DATA_BITRATE         1000000UL     /* so a new bus works on long or rough wiring */
+#define SB_BITRATE_COUNT        8             /* entries in sb_bitrates */
+#define SB_BITRATE_LISTEN_MS    250           /* searching: time on each bit rate */
+#define SB_BITRATE_LOST_MS      500           /* errors and no frame for this long: search again */
+#define SB_BITRATE_SWITCH_MS    200           /* a requested bit rate: every node switches this long after the request */
+#define SB_BITRATE_CONFIRM_MS   1000          /* the requester hears nothing at the new rate this long: goes back */
 #define SB_HEARTBEAT_MS         100           /* heartbeat period (1017h default) */
 #define SB_HEARTBEAT_TIMEOUT_MS 250           /* a node is lost after this long without one */
 #define SB_USDO_TIMEOUT_MS      100           /* per request */
 #define SB_LSS_TIMEOUT_MS       10            /* per LSS request */
 #define SB_SYNC_PERIOD_US       100000UL      /* SYNC period of a time producer (1006h default) */
-#define SB_MANAGER_ID           1
+#define SB_MANAGER_ID           1             /* fixed: the manager; the others claim theirs */
+#define SB_FIRST_CLAIM_ID       2             /* node IDs claimed: 2..127 */
+#define SB_CLAIM_LISTEN_MS      250           /* listen this long (and up to 63 ms more) before claiming */
+#define SB_HEARTBEAT_LENGTH     6             /* state, serial number (1018h:4), flags */
+#define SB_HEARTBEAT_FIXED_ID   0x01          /* flags: the node ID is fixed, it can't move */
+#define SB_TIME_LENGTH          17            /* bus time frame: time, producer quality, epoch */
+#define SB_TIME_ELECT_SYNCS     3             /* a time producer is gone after this many SYNC periods */
+#define SB_TIME_TAKEOVER_MS     2000          /* a better clock waits this long before taking over */
+
+/* Time sources. A clock's quality is one number, lower is better:
+ *   priority << 56 | class << 48 | accuracy << 32 | serial number
+ * priority: set by the user; SB_TIME_PRIORITY_NEVER: never produces.
+ * class: what the clock follows. accuracy: in 0.01 ppm. The serial number
+ * settles ties. */
+#define SB_TIME_PRIORITY_NEVER   255
+#define SB_TIME_PRIORITY_MANAGER 128
+#define SB_TIME_PRIORITY_DEFAULT 200   /* every Skipper board (Arduino library), unless set */
+#define SB_CLOCK_LOCKED          0    /* locked to GPS, PPS or another reference */
+#define SB_CLOCK_HOLDOVER        1    /* was locked, running free since */
+#define SB_CLOCK_TCXO            2    /* temperature compensated or oven crystal */
+#define SB_CLOCK_CRYSTAL         3
+#define SB_CLOCK_RC              4    /* RC oscillator, or not known */
 #define SB_UNCONFIGURED         0xFF
 #define SB_ALL_NODES            0
 
@@ -75,13 +101,14 @@ extern "C" {
 #define SB_COB_SYNC         0x080
 #define SB_COB_EMCY         0x080   /* + node ID */
 #define SB_COB_TIME         0x100
-#define SB_COB_BUS_TIME     (0x480 + SB_MANAGER_ID)        /* bus time after each SYNC */
+#define SB_COB_BUS_TIME     (0x480 + SB_MANAGER_ID)        /* bus time after each SYNC, from any producer */
 #define SB_COB_TPDO(n)      (0x180 + 0x100 * ((n) - 1))   /* + node ID, n = 1..4 */
 #define SB_COB_RPDO(n)      (0x200 + 0x100 * ((n) - 1))   /* + node ID, n = 1..4 */
 #define SB_COB_USDO_SERVER  0x580   /* + server node ID: responses */
 #define SB_COB_USDO_CLIENT  0x600   /* + client node ID: requests */
 #define SB_COB_USER_FIRST   0x680
 #define SB_COB_USER_LAST    0x6DF
+#define SB_COB_BITRATE      0x6E0   /* move to another bit rate: [entry, delay ms (u16)] */
 #define SB_COB_HEARTBEAT    0x700   /* + node ID */
 #define SB_COB_LSS_RESPONSE 0x7E4
 #define SB_COB_LSS_REQUEST  0x7E5
@@ -210,6 +237,21 @@ typedef struct {
  * ticks when this frame has left. */
 #define SB_FRAME_STAMP 0x01
 
+/* The bit rates a Skipper bus can run at. The manager picks one; every
+ * other node finds it by listening on each in turn. */
+typedef struct {
+  uint32_t nominal;   /* arbitration phase, bit/s */
+  uint32_t data;      /* data phase (bit rate switch), bit/s */
+} sb_bitrate_t;
+
+extern const sb_bitrate_t sb_bitrates[SB_BITRATE_COUNT];
+
+/* Controller modes for port.bitrate. */
+#define SB_CAN_NORMAL 0   /* take part in the bus */
+#define SB_CAN_LISTEN 1   /* receive and acknowledge valid frames; send nothing else,
+                           * not even error flags (restricted operation) */
+#define SB_CAN_SILENT 2   /* receive only, never acknowledge (bus monitoring) */
+
 typedef struct sb_node sb_node_t;
 
 /* A timer callback: the bus time (ns) it was set for, and its arg. */
@@ -229,7 +271,19 @@ typedef struct {
    * if it already has), and interrupt now. The interrupt calls sb_alarm(). */
   void (*alarm)(void *context, uint32_t ticks);
   void (*alarm_now)(void *context);
-  /* Settings storage (node ID, heartbeat, PDO IDs). */
+  /* Start the controller at these bit rates in a mode SB_CAN_..., dropping
+   * any frames it holds. With it the node sets the bit rate itself, and
+   * searches sb_bitrates for the bus's (see sb_set_bitrate). Without it the
+   * application starts the controller. */
+  bool (*bitrate)(void *context, uint32_t nominal, uint32_t data, uint8_t mode);
+  /* Whether the controller saw protocol errors (stuff, form, bit, CRC)
+   * since the last call: the bus runs at another bit rate. A missing
+   * acknowledge doesn't count. Called from every sb_process(), so the port
+   * can also act on a missing acknowledge here: cancel the frame, rather
+   * than let the controller send it again and again (see sb_stm32h5.c).
+   * Optional. */
+  bool (*bus_errors)(void *context);
+  /* Settings storage (node ID, heartbeat, PDO IDs, bit rate). */
   bool (*save)(void *context, const void *data, uint16_t length);
   bool (*load)(void *context, void *data, uint16_t length);
   /* Critical section, if sb_process() runs in an interrupt. */
@@ -291,7 +345,7 @@ typedef struct {
 typedef struct {
   uint32_t magic;
   uint8_t node_id;
-  uint8_t reserved;
+  uint8_t bitrate;          /* index into sb_bitrates found last */
   uint16_t heartbeat_ms;
   uint32_t tpdo_cob[SB_MAX_PDO];
   uint32_t rpdo_cob[SB_MAX_PDO];
@@ -311,12 +365,34 @@ struct sb_node {
   uint32_t device_type;     /* 1000h */
 
   volatile uint8_t node_id;
-  uint8_t pending_id;       /* LSS: becomes node_id at reset communication */
-  uint8_t fixed_id;         /* nonzero: set by the application, no LSS */
+  uint8_t pending_id;       /* claimed or set by LSS: becomes node_id at reset communication */
+  uint8_t fixed_id;         /* nonzero: set by the application, never claimed */
   volatile uint8_t state;
   bool auto_start;          /* go operational without NMT start */
   bool sniffer;             /* receive everything, send nothing on its own */
+  bool silent;              /* sniffer: never acknowledge */
   bool started;
+
+  /* Bit rate (with port.bitrate): an index into sb_bitrates. */
+  struct {
+    uint8_t index;          /* in use, or being listened on */
+    bool fixed;             /* set with sb_set_bitrate: never searched */
+    bool changed;           /* fixed: not the rate stored at the last start */
+    volatile bool searching;
+    uint8_t first;          /* where this round of the table started */
+    bool round_errors;      /* errors seen this round */
+    bool errors;            /* errors since the last frame received */
+    uint32_t since;         /* ms: on this rate since / last frame received */
+    uint16_t extra;         /* searching: ms more on the round's last entry, random */
+    uint8_t lost;           /* searches since a frame was last received */
+    uint8_t good;           /* the last rate frames were received at */
+    bool pending;           /* a switch to next at switch_at */
+    bool requested;         /* we asked for it */
+    uint8_t next;
+    uint32_t switch_at;
+    bool confirming;        /* we asked for this rate: go back to good if nobody is here */
+    uint32_t confirm_since;
+  } rate;
   uint8_t error_register;
   bool collision_reported;
   uint16_t heartbeat_ms;
@@ -342,7 +418,16 @@ struct sb_node {
 #if SB_HEARTBEAT_WATCH
   volatile uint8_t remote_state[128];
   volatile uint32_t remote_last[128];
+  volatile uint32_t remote_serial[128];   /* identity[3] from its heartbeat, 0 if not sent */
 #endif
+
+  /* Claiming a node ID: listen, then take one nobody uses. */
+  struct {
+    bool active;              /* listening */
+    uint32_t since, wait;     /* ms */
+    uint8_t preferred;        /* tried first: stored, or from the serial number */
+    uint32_t seen[4];         /* IDs heard in heartbeats since the claim began */
+  } claim;
 
   /* USDO server: one segmented transfer at a time. */
   struct {
@@ -399,7 +484,19 @@ struct sb_node {
     volatile uint8_t current;
     uint64_t rate_nominal;
     int64_t freq;              /* rate correction, 2^-32 */
-    bool producer;
+    bool producer;             /* sending SYNC and bus time now */
+    uint8_t priority, clock_class;   /* as a time source; priority NEVER: not one */
+    uint16_t accuracy;         /* 0.01 ppm */
+    uint32_t candidate_since;  /* ms: a source not producing, listening since */
+    bool heard_better, heard_worse;
+    uint32_t better_ms, worse_ms;   /* ms: last time from a better / worse producer */
+    bool has_source;           /* following a producer */
+    uint64_t source;           /* its quality */
+    uint32_t source_ms;
+    uint8_t epoch;             /* deliberate steps of the bus time so far */
+    bool epoch_known;
+    bool step_pending;         /* for on_time_step, outside the lock */
+    int64_t step_ns;
     uint32_t period_us;        /* 1006h */
     uint32_t cob;              /* bus time messages */
     int32_t rx_offset_ns;
@@ -430,6 +527,10 @@ struct sb_node {
   /* Callbacks, all called from sb_process(). */
   void (*on_state)(sb_node_t *node, uint8_t state);                 /* own NMT state */
   void (*on_remote_state)(sb_node_t *node, uint8_t id, uint8_t state);
+  /* Bus time jumped by step_ns: the first sync, a new time producer far
+   * off, or the producer setting the time (sb_time_set). Timers keep their
+   * bus times: an every() stays in step with bus time on every board. */
+  void (*on_time_step)(sb_node_t *node, int64_t step_ns);
   void (*on_emcy)(sb_node_t *node, uint8_t id, const sb_emcy_t *emcy);
   void (*on_frame)(sb_node_t *node, const sb_frame_t *frame);       /* raw CAN / sniffer */
   void *user;
@@ -454,10 +555,41 @@ bool sb_set_pdo_cob(sb_node_t *node, bool transmit, uint8_t number, uint32_t cob
 uint32_t sb_pdo_cob(sb_node_t *node, bool transmit, uint8_t number);
 bool sb_tpdo_send(sb_node_t *node, uint8_t number);
 
-/* Start. id 1..127 fixes the node ID (no LSS); 0 uses the stored ID, or
- * waits unconfigured for the LSS manager. */
+/* Start. id 1..127 fixes the node ID. 0 claims one: the node listens for
+ * SB_CLAIM_LISTEN_MS to see which IDs are in use (every heartbeat carries
+ * its sender's serial number), then takes the one it had last time, or
+ * the first time one from its serial number, or failing that the next free
+ * one, and stores it. If another node turns out to have the same ID, the
+ * one with the lower serial number keeps it and the other claims a new one.
+ * The real, fixed name of a node is its identity; the node ID is only its
+ * address on the bus and may differ from one start to the next.
+ *
+ * With port.bitrate the node first searches for the bus's bit rate: it
+ * listens on each of sb_bitrates in turn, starting with the one it found
+ * last, and joins at the first one it receives a frame on. Meanwhile its
+ * state is SB_STATE_BOOTUP and it sends nothing. If a whole round of the
+ * table is silent (no frames, no errors) it joins at the one it found last,
+ * or at the default if it lost the bus twice without hearing anything.
+ * Later, errors and no frame for SB_BITRATE_LOST_MS start a new search.
+ * No node sets the rate; any node can move the bus to another one with
+ * sb_bitrate_request(). */
 void sb_start(sb_node_t *node, uint8_t id);
-void sb_start_sniffer(sb_node_t *node);
+/* silent: never acknowledge, invisible on the bus. */
+void sb_start_sniffer(sb_node_t *node, bool silent);
+
+/* Before sb_start(): run at sb_bitrates[index] and never search or follow
+ * a change, or -1 to search (the default). false if there is no such entry. */
+bool sb_set_bitrate(sb_node_t *node, int index);
+/* The index into sb_bitrates the node runs at, -1 while searching. */
+int sb_bitrate(sb_node_t *node);
+/* The index of these rates in sb_bitrates, or -1. */
+int sb_bitrate_find(uint32_t nominal, uint32_t data);
+/* Move the whole bus to sb_bitrates[index]: every node switches
+ * SB_BITRATE_SWITCH_MS after the request and sends a heartbeat. If this
+ * node hears nothing at the new rate within SB_BITRATE_CONFIRM_MS, it goes
+ * back to the last rate it heard frames at. false while searching, with a
+ * fixed rate, or if there is no such entry. */
+bool sb_bitrate_request(sb_node_t *node, int index);
 void sb_receive(sb_node_t *node, const sb_frame_t *frame);   /* from the CAN interrupt */
 void sb_process(sb_node_t *node);                            /* every ~1 ms */
 void sb_reset_communication(sb_node_t *node);
@@ -471,11 +603,27 @@ bool sb_send(sb_node_t *node, const sb_frame_t *frame);      /* raw CAN: user ID
 
 /* ---- Bus time ------------------------------------------------------------ */
 /*
- * One node (the manager) produces: SYNC every 1006h, then its time of that
- * SYNC. Every other node follows. Before the first SYNC a node counts its
- * own clock.
+ * One node produces: SYNC every 1006h, then its time of that SYNC. Every
+ * other node follows. Before the first SYNC a node counts its own clock.
+ *
+ * Any node can be a time source (sb_time_source). The best one produces:
+ * a source listens for SB_TIME_ELECT_SYNCS SYNC periods and starts if it
+ * heard no better one, a producer that hears a better one stops, and the
+ * others follow the best they hear. A better source that finds a worse one
+ * producing waits SB_TIME_TAKEOVER_MS before taking over. The new producer
+ * carries on the bus time it was following, so nothing jumps.
  */
+/* Become a time source with this quality (see SB_CLOCK_...), or stop being
+ * one with priority SB_TIME_PRIORITY_NEVER. Call again when the clock
+ * changes, e.g. it lost its GPS lock. */
+void sb_time_source(sb_node_t *node, uint8_t priority, uint8_t clock_class, uint16_t accuracy);
+/* A time source that produces at once (on), or none (off). 1005h bit 30. */
 void sb_time_producer(sb_node_t *node, bool on);
+bool sb_time_producing(sb_node_t *node);
+uint64_t sb_time_quality(sb_node_t *node);
+/* The producer only: step the bus time to bus_ns. Every node steps with it
+ * at its next SYNC and calls on_time_step. false if not the producer. */
+bool sb_time_set(sb_node_t *node, uint64_t bus_ns);
 uint64_t sb_time_ns(sb_node_t *node);
 uint64_t sb_time_micros(sb_node_t *node);
 /* Bus time of a port tick stamp from the last second or so. */
@@ -524,19 +672,23 @@ bool sb_lss_fastscan(sb_node_t *node, uint32_t identity[4]);
 /* Wait, keeping the stack running. */
 void sb_wait(sb_node_t *node, uint32_t ms);
 
+/* The node ID of the node with this serial number (1018h:4), from the
+ * heartbeats; 0 if none is on the bus. Needs SB_HEARTBEAT_WATCH. */
+uint8_t sb_find_node(sb_node_t *node, uint32_t serial);
+
 /* ---- Skipper bus manager --------------------------------------------------- */
 
 typedef struct {
   uint32_t board_id;        /* 1018h:4, printed on the module */
   uint32_t identity[4];     /* filled in once found */
-  uint8_t node_id;          /* assigned: 2, 3, ... in declaration order */
+  uint8_t node_id;          /* the ID it claimed */
   bool found;
 } sb_bus_module_t;
 
-/* Give the declared modules node IDs 2, 3, ... (in order) over LSS, leave
- * every other node unconfigured, and start the declared ones. Returns the
- * number of declared modules found. */
-int sb_bus_assign(sb_node_t *manager, sb_bus_module_t *modules, int count);
+/* Find the declared modules by board ID, read their identity, and start
+ * them. Waits until all are there, or long enough for any module that is
+ * starting up to have claimed its ID. Returns the number found. */
+int sb_bus_find(sb_node_t *manager, sb_bus_module_t *modules, int count);
 
 /* ---- Helpers --------------------------------------------------------------- */
 

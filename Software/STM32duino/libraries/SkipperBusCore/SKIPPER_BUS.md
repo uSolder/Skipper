@@ -6,9 +6,71 @@ follows it, a Skipper can manage it.
 
 ## Physical layer
 
-The bus is CAN FD only: ISO frames with bit rate switching, 500 kbit/s
-arbitration at an 87.5 % sample point and 5 Mbit/s data at 75 %.
-Transmitter delay compensation is on. Put a 120 ohm terminator at each end.
+The bus is CAN FD only: ISO frames with bit rate switching, the
+arbitration phase at an 87.5 % sample point and the data phase at 75 %.
+Transmitter delay compensation is on for data rates of 1 Mbit/s and up.
+Put a 120 ohm terminator at each end.
+
+### Bit rates
+
+The bus runs at one of these pairs. No node sets it, not even the
+manager: every node finds it, and any node can move the whole bus to
+another.
+
+| Entry | Arbitration | Data |
+|---|---|---|
+| 0 (default) | 100 kbit/s | 1 Mbit/s |
+| 1 | 125 kbit/s | 1 Mbit/s |
+| 2 | 250 kbit/s | 1 Mbit/s |
+| 3 | 250 kbit/s | 2 Mbit/s |
+| 4 | 500 kbit/s | 2 Mbit/s |
+| 5 | 500 kbit/s | 5 Mbit/s |
+| 6 | 1 Mbit/s | 2 Mbit/s |
+| 7 | 1 Mbit/s | 5 Mbit/s |
+
+The default is slow on purpose, so a new bus works on long or rough
+wiring; move it up with a rate change once the wiring is known to take
+it.
+
+At start a node listens on each entry in turn for 250 ms, beginning with
+the one it used last (entry 0 if none), in restricted operation: it
+acknowledges frames it receives without error and sends nothing else, not
+even an error flag, so a wrong guess doesn't disturb the bus. A frame
+received without error ends the search; the node stores the entry and
+starts as usual (boot-up message). Heartbeats every 100 ms mean each guess
+sees at least two frames on a running bus, so one round of the table
+takes at most 2 s.
+
+If a whole round brings no frame and no error, the bus is quiet rather
+than at another rate, and the node starts at the entry it began with. The
+round's last entry gets a random 0-499 ms more, so of boards switched on
+together one starts first and the others find it. Once started, a node
+that sees errors and receives nothing for 500 ms searches again.
+
+Boards stored at different rates and switched on together could keep
+missing each other. A node that lost the bus twice without hearing a frame
+in between starts a quiet bus at entry 0 instead, so they meet there if
+not before. In simulation two such boards met within 9 s.
+
+**Changing the rate.** Any node can move the bus: it sends `[entry, delay
+in ms (u16)]` on 6E0h, with a delay of 200 ms. Every node that hears it
+switches to that entry when the delay is up, stores it, keeps its node ID
+and state, and sends a heartbeat straight away. If the node that asked
+hears nothing at the new rate within 1 s, nobody followed: it goes back to
+the last rate it heard frames at, and stores that again. A node that
+missed the request, or was off at the time, finds the new rate by
+searching.
+
+Firmware can also fix a node's rate; such a node never searches and never
+follows a change.
+
+A frame nobody acknowledges is cancelled within a millisecond, not sent
+again and again as CAN otherwise would. A node that has just switched to a
+slower rate waits for 11 of its own recessive bits before it takes part,
+and the few bits between two tries at a faster rate are never enough: a
+node left at the old rate would lock out one at the new rate, which would
+never be heard. It also keeps a node alone on the bus from filling
+it.
 
 Frames are padded with zeros up to the next CAN FD size (12, 16, 20, 24, 32,
 48 or 64 bytes), so take the length from the message itself, not from the
@@ -21,15 +83,16 @@ The protocol only uses 11-bit IDs.
 | ID | Use |
 |---|---|
 | 000h | NMT |
-| 080h | SYNC, from the manager |
+| 080h | SYNC, from the time producer |
 | 081h-0FFh | EMCY, 080h + node ID |
 | 100h | TIME (not yet) |
 | 181h-1FFh, 281h..., 381h..., 481h... | TPDO 1-4, + node ID |
-| 481h | Bus time, from the manager (its TPDO 4) |
+| 481h | Bus time, from the time producer (see Bus time) |
 | 201h-27Fh, 301h..., 401h..., 501h... | RPDO 1-4, + node ID |
 | 581h-5FFh | USDO reply, 580h + server node ID |
 | 601h-67Fh | USDO request, 600h + client node ID |
 | 680h-6DFh | Free for raw CAN |
+| 6E0h | Bit rate change: entry, delay in ms (see Bit rates) |
 | 701h-77Fh | Heartbeat and boot-up, 700h + node ID |
 | 7E4h | LSS reply |
 | 7E5h | LSS request |
@@ -38,15 +101,37 @@ All 29-bit IDs are free for raw CAN too.
 
 ## Node IDs
 
-Node ID 1 is the manager, which is a Skipper running SkipperBus. Modules
-get 2 to 127. SkipperBus hands out 2, 3, 4 and so on in the order the
-modules are declared in the sketch.
+A node's real name is its 128-bit identity from 1018h: vendor, product
+code, revision and serial number. A Skipper's serial number comes from its
+chip's unique ID, and is the board ID printed on a module. The node ID is
+only the node's address on the bus: 7 bits, so it fits in the 11-bit CAN
+IDs. It can differ from one start to the next.
 
-FFh means unconfigured. An unconfigured node only answers LSS. It sends no
-heartbeat and ignores NMT and PDOs.
+Node ID 1 is fixed for the manager. Firmware can fix any other node ID
+too. Every other node claims one of 2 to 127 itself:
 
-A node keeps its node ID in flash (LSS store) and uses it again after a
-power cycle.
+1. It listens for 250 ms, plus 0 to 63 ms worked out from its serial number
+   and the time, so nodes that start together don't claim together. Every
+   heartbeat it hears marks that node ID as taken.
+2. It takes the node ID it had last time if that's free. The first time, it
+   tries 2 + (serial number mod 126). If that's taken, it takes the next
+   free one after it, going round from 127 to 2.
+3. It stores the ID and starts (boot-up message).
+
+While listening the node ID is FFh (unconfigured): the node sends nothing
+and only takes part in LSS.
+
+Two nodes can still end up with the same ID, if they claim at the same
+moment or a node comes back with an ID that someone took while it was
+away. Each hears the other's heartbeat on its own ID, since a CAN node
+never receives its own frames. The node with the lower serial number keeps
+the ID. The other one takes the next free ID, stores it, and
+starts again with a new boot-up message. A node whose ID is fixed always
+keeps it, and so does a node whose heartbeat doesn't say who it is
+(plain CANopen). If two nodes with fixed IDs clash, both send EMCY 8150h.
+
+Anyone who needs a particular module finds it by its serial number in the
+heartbeats, never by a node ID kept from before.
 
 ## NMT and heartbeat
 
@@ -54,17 +139,29 @@ NMT is `[command, node ID]` on 000h. Node ID 0 means every node. The
 commands are 01h start, 02h stop, 80h pre-operational, 81h reset node and
 82h reset communication.
 
-After reset communication a node sends `[00h]` on 700h + node ID (boot-up).
-After that it sends `[state]` on the same ID every 100 ms (1017h), where the
-state is 04h stopped, 05h operational or 7Fh pre-operational. If nothing
-comes from a node for 250 ms, it counts as gone.
+After reset communication a node sends a boot-up message on 700h + node ID.
+After that it sends a heartbeat on the same ID every 100 ms (1017h). Both
+are 6 bytes, which CAN FD sends as 8:
+
+| Bytes | Content |
+|---|---|
+| 0 | State: 00h boot-up, 04h stopped, 05h operational, 7Fh pre-operational |
+| 1-4 | Serial number (1018h:4) |
+| 5 | Flags. Bit 0: the node ID is fixed, so the node can't move |
+
+The rest of the identity (vendor, product code, revision) is in 1018h, for
+anyone who reads it.
+
+A plain CANopen heartbeat with only the state byte is understood too. If
+nothing comes from a node for 250 ms, it counts as gone.
 
 Modules start in pre-operational and wait for NMT start. Firmware can make
 a module start by itself, but that is off by default. In pre-operational
 there are no PDOs. A stopped node only handles NMT, heartbeat and LSS.
 
 If a declared module sends a boot-up message, the manager sends it NMT
-start again, so a module that reboots carries on.
+start again, so a module that reboots, or moves to another node ID, carries
+on.
 
 ## PDOs
 
@@ -91,31 +188,33 @@ it's longer than the next CAN FD size the node sends EMCY 8220h.
 
 ## Bus time
 
-The bus has one clock, the manager's. Every node keeps its own copy of it,
+The bus has one clock, the time producer's. Every node keeps its own copy of it,
 steered to match, so things on different modules can happen at the same
 moment: LEDs blinking together, samples taken together, outputs
 switched together. Between two Skippers the copies agree to within about
 20 ns.
 
-The manager sends SYNC on 080h every 100 ms (1006h), with no data. It notes
+The producer sends SYNC on 080h every 100 ms (1006h), with no data. It notes
 the moment the frame left its CAN controller, and straight after sends that
-moment in its own time on 481h:
+moment in its own time on 481h, 17 bytes (sent as 20):
 
 | Byte | |
 |---|---|
 | 0-3 | Bus time in µs, low 32 bits (1013h) |
 | 4-5 | ns past that µs, 0-999 |
 | 6-7 | Bus time in µs, bits 32-47 |
+| 8-15 | The producer's quality as a time source, lower is better (see below) |
+| 16 | Epoch: goes up by one each time the producer sets the time |
 
 With all 48 bits every node has the same full time, so it never wraps
 between boards (2^48 µs is about 9 years).
 
 Every other node notes the moment the SYNC arrived, on its own clock. When
 the time follows, it compares the two. The first time it simply takes the
-manager's time. After that it changes the rate of its copy a little at each
-SYNC so the difference goes to zero and stays there, which also takes care
-of the two crystals running at slightly different speeds. If it ever finds
-itself more than 1 ms out, it takes the manager's time again.
+producer's time. After that it changes the rate of its copy a little at
+each SYNC so the difference goes to zero and stays there, which also takes
+care of the two crystals running at slightly different speeds. If it ever
+finds itself more than 1 ms out, it takes the producer's time again.
 
 Both moments come from the CAN interrupt, which reads the core's cycle
 counter first thing. The interrupt has the highest priority and runs from
@@ -125,14 +224,54 @@ What is left over is a fixed offset between the sending and the receiving
 side, set once for the hardware (`SB_TIME_RX_OFFSET_NS`).
 
 Bus time never stops. A node that hasn't heard SYNC yet counts from its
-own start. If the SYNC stops (the manager unplugged), the nodes carry on at
-the rate they learnt; between two Skippers that came to about 250 ns of
-drift after 15 s. When the manager comes back they are pulled in again
-without a jump. A manager whose time is more than 1 ms away (one that
-restarted, say) is taken over straight away, and that is a jump.
+own start. If the SYNC stops (the producer unplugged), the nodes carry on
+at the rate they learnt; between two Skippers that came to about 250 ns of
+drift after 15 s, and another node takes over producing (below). A
+producer whose time is more than 1 ms away (one that restarted, say) is
+taken over straight away, and that is a jump.
 
 For CANopen tools this is the usual SYNC, and the time is 1013h in a PDO on
-481h. Bytes 4-7 are extra.
+481h. Bytes 4 onwards are extra.
+
+### Who produces
+
+No node has to produce; any node can. Each node that may is a time
+source, with a quality: a 64-bit number, lower is better, made of
+
+| Bits | |
+|---|---|
+| 56-63 | Priority, set by the firmware. 255: never produces |
+| 48-55 | Clock class: 0 locked to GPS, PPS or another reference, 1 was locked and runs free since, 2 TCXO or oven crystal, 3 crystal, 4 RC or not known |
+| 32-47 | Accuracy of the clock, in 0.01 ppm |
+| 0-31 | Serial number, so no two are equal |
+
+The manager is a time source with priority 128, crystal, 20 ppm, unless
+its firmware says otherwise. Every other Skipper board is one too, with
+priority 200, so a bus with no manager still has a clock; plain firmware
+built on the core is not one unless it says so. A time node with a better clock, a GPS module for
+instance, would use a priority below 128.
+
+Every node hears every time frame, and with it the quality of the node
+that sent it:
+
+* A time source listens for three SYNC periods (300 ms). If it heard no
+  better producer in that time, it starts producing.
+* A producer that hears a better one stops straight away, and follows it.
+* A source that hears a worse one producing waits 2 s before it starts, so
+  a board that starts and stops doesn't pull the time around.
+* The others follow the best producer they hear. They follow a worse one
+  only once the best has been quiet for three SYNC periods.
+
+A new producer carries on the bus time it was following, so a handover
+moves nothing. Two producers can overlap for a moment; nodes follow the
+better one meanwhile.
+
+The producer can set the bus time, a jump forward or back (GPS time
+arriving, say). It adds one to the epoch in its time frames, so every node
+takes the new time at the next SYNC, however far it moved, and tells the
+firmware how far its time jumped. Timers set for bus times then run at the
+new times, so firmware with timers set should check what the jump means
+for them.
 
 ### Timers at bus times
 
@@ -159,8 +298,8 @@ void blink(uint64_t time) {         // time: the bus time it was set for, µs
 ```
 
 A start time already past is fine: the timer starts on the next time in
-step with it. If bus time jumps (a new manager), timers stay in step with
-the new bus time.
+step with it. If bus time jumps (the producer sets it, or a new producer
+more than 1 ms away), timers stay in step with the new bus time.
 
 ## Object dictionary
 
@@ -307,7 +446,7 @@ SkipperBusCore sends these codes by itself:
 |---|---|
 | 0000h | No errors left |
 | 8110h | Received frames were lost |
-| 8150h | Another node sends heartbeats with this node's ID |
+| 8150h | Another node sends heartbeats with this node's fixed ID |
 | 8160h | Another node uses this node's ID for USDO |
 | 8210h | RPDO too short, not used |
 | 8220h | RPDO longer than expected |
@@ -330,36 +469,36 @@ These commands are supported:
 
 * 04h switch state global
 * 40h-43h switch state selective (reply 44h)
-* 11h configure node ID (FFh allowed)
-* 13h configure bit timing, which is always refused because the bit rates
-  are fixed
+* 11h configure node ID. The node starts with it at once, and keeps it if
+  stored; FFh makes it claim a new one.
+* 13h configure bit timing, which is always refused: nodes find the bit
+  rate by listening, and change it with 6E0h (see Bit rates)
 * 17h store configuration
 * 5Ah-5Dh inquire identity, 5Eh inquire node ID
 * 51h fastscan (reply 4Fh)
 
-Only unconfigured nodes in waiting state answer fastscan.
+Only unconfigured nodes in waiting state answer fastscan. Since nodes claim
+their own IDs, that is only while they listen before claiming.
 
 One thing differs from plain LSS. When a node leaves configuration state
 with a different node ID from the one it's using, it switches to the new
-one straight away (reset communication). An unconfigured node that gets an
-ID starts up at once, and a configured node that's set to FFh goes quiet.
+one straight away (reset communication).
 
 ## What the manager does at start-up
 
-1. Sends NMT reset communication to all and waits 300 ms for boot-up
-   messages.
-2. Reads 1018h:4 at each declared node ID (2, 3, ...). If the board ID is
-   the right one, that module is done.
-3. Reads the identity of every other node that has an ID, selects it over
-   LSS and sets its node ID to FFh. If its board ID isn't declared at all,
-   it stores FFh too, so the node stays unconfigured.
-4. If a declared module is still missing, runs fastscan until no
-   unconfigured node answers, then gives each declared module its node ID
-   and stores it.
-5. Sends NMT start to each declared module.
+The manager doesn't set the bit rate or hand out node IDs. SkipperBus
+finds each declared module by its board ID:
 
-If every module already has the right ID this takes about 0.3 s. Each
-module that has to be found with fastscan adds about 0.6 s.
+1. Finds the bit rate, like every node: a fraction of a second on a running
+   bus, up to about 2.5 s on a quiet one.
+2. Waits until a heartbeat with each declared board ID has been heard, or
+   long enough for a module starting with the manager to claim its ID and
+   send its boot-up message: 250 + 64 + 200 + 50 ms. If the bus isn't at
+   the default bit rate, it waits up to 2 s more, for new modules still
+   finding the rate.
+3. Reads the identity (1018h) of each module found.
+4. Sends NMT start to each one.
 
-If some node is using node ID 1, it clashes with the manager. The manager
-then sets every LSS node to FFh and starts the assignment again.
+If every module is already running this is immediate. A module that turns
+up later, or moves to another node ID, is noticed from its boot-up message:
+SkipperBus points its PDOs at the new ID and starts it.

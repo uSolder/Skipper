@@ -31,9 +31,13 @@
 #define RAM_CODE __attribute__((section(".RamFunc"), noinline))
 
 static sb_node_t *active_node;
+static sb_node_t *port_node;   /* from sb_h5_begin, for port.bitrate */
+static uint32_t port_clock_hz;
 static void alarm_start(void);
 static bool bit_rate_switch;
 static volatile uint32_t bus_off_count;
+static volatile bool errors_seen;
+static volatile uint32_t unheard_count;   /* frames cancelled for want of an acknowledge */
 
 static const uint8_t dlc_bytes[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64 };
 
@@ -92,7 +96,32 @@ static bool wait_bit(volatile uint32_t *reg, uint32_t mask, bool set)
   return false;
 }
 
-static bool start(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_rate, uint32_t data_rate, bool monitor)
+/* PSR's last error codes read as 7 (no change) after each read, so every
+ * read goes through here. Stuff, form, bit and CRC errors count; 3 (no
+ * acknowledge) only means nobody else is listening.
+ *
+ * A frame with a bit rate switch reports a missing acknowledge in DLEC.
+ *
+ * Nobody listening: cancel what is waiting to go. CAN would send the frame
+ * again and again with a few recessive bits between tries, and a node
+ * joining at a slower bit rate waits for 11 of its own recessive bits
+ * before it can take part: it never would, and never acknowledge. */
+static RAM_CODE uint32_t read_psr(FDCAN_GlobalTypeDef *can)
+{
+  uint32_t psr = can->PSR;
+  uint32_t lec = (psr & FDCAN_PSR_LEC) >> FDCAN_PSR_LEC_Pos;
+  uint32_t dlec = (psr & FDCAN_PSR_DLEC) >> FDCAN_PSR_DLEC_Pos;
+  if ((lec != 0 && lec != 3 && lec != 7) || (dlec != 0 && dlec != 3 && dlec != 7)) {
+    errors_seen = true;
+  }
+  if ((lec == 3 || dlec == 3) && can->TXBRP != 0) {
+    can->TXBCR = can->TXBRP;
+    unheard_count++;
+  }
+  return psr;
+}
+
+static bool start(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_rate, uint32_t data_rate, uint8_t mode)
 {
   timing_t nominal, data = { 1, 1, 1 };
   if (!find_timing(clock_hz, nominal_rate, 512, 256, 128, 875, &nominal)) {
@@ -106,6 +135,11 @@ static bool start(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_rate, uin
   sb_h5_end();
   RCC->APB1HENR |= RCC_APB1HENR_FDCANEN;
   (void)RCC->APB1HENR;
+  /* From reset: error counts and bus-off from another bit rate don't carry
+   * over. Bus-off recovery counts recessive bits at the new rate, and at a
+   * wrong one it may never finish. */
+  RCC->APB1HRSTR |= RCC_APB1HRSTR_FDCANRST;
+  RCC->APB1HRSTR &= ~RCC_APB1HRSTR_FDCANRST;
 
   FDCAN_GlobalTypeDef *can = FDCAN1;
   can->CCCR &= ~FDCAN_CCCR_CSR;
@@ -119,7 +153,10 @@ static bool start(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_rate, uin
   cccr &= ~(FDCAN_CCCR_DAR | FDCAN_CCCR_TXP | FDCAN_CCCR_TEST | FDCAN_CCCR_MON | FDCAN_CCCR_ASM | FDCAN_CCCR_BRSE);
   cccr |= FDCAN_CCCR_PXHD | FDCAN_CCCR_FDOE;
   if (bit_rate_switch) cccr |= FDCAN_CCCR_BRSE;
-  if (monitor) cccr |= FDCAN_CCCR_MON;
+  if (mode == SB_CAN_SILENT) cccr |= FDCAN_CCCR_MON;
+  /* Restricted operation: acknowledges valid frames, sends no frames and
+   * no error flags, so trying a bit rate never disturbs the bus. */
+  if (mode == SB_CAN_LISTEN) cccr |= FDCAN_CCCR_ASM;
   can->CCCR = cccr;
 
   can->NBTP = ((nominal.seg2 - 1) << FDCAN_NBTP_NSJW_Pos) | ((nominal.seg1 - 1) << FDCAN_NBTP_NTSEG1_Pos)
@@ -154,19 +191,43 @@ static bool start(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_rate, uin
   NVIC_SetPriority(FDCAN1_IT0_IRQn, 0);
   NVIC_EnableIRQ(FDCAN1_IT0_IRQn);
   alarm_start();
+  if (TIM5->DIER & TIM_DIER_CC1IE) {
+    /* An alarm that came while active_node was NULL was missed: run it. */
+    NVIC_SetPendingIRQ(TIM5_IRQn);
+  }
 
   can->CCCR &= ~FDCAN_CCCR_INIT;
-  return wait_bit(&can->CCCR, FDCAN_CCCR_INIT, false);
+  bool ok = wait_bit(&can->CCCR, FDCAN_CCCR_INIT, false);
+  read_psr(can);
+  errors_seen = false;
+  return ok;
 }
 
-bool sb_h5_begin(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_rate, uint32_t data_rate)
+void sb_h5_begin(sb_node_t *node, uint32_t clock_hz)
 {
-  return start(node, clock_hz, nominal_rate, data_rate, false);
+  port_node = node;
+  port_clock_hz = clock_hz;
 }
 
-bool sb_h5_begin_monitor(sb_node_t *node, uint32_t clock_hz, uint32_t nominal_rate, uint32_t data_rate)
+bool sb_h5_bitrate(void *context, uint32_t nominal_rate, uint32_t data_rate, uint8_t mode)
 {
-  return start(node, clock_hz, nominal_rate, data_rate, true);
+  (void)context;
+  if (port_node == NULL) {
+    return false;
+  }
+  return start(port_node, port_clock_hz, nominal_rate, data_rate, mode);
+}
+
+bool sb_h5_bus_errors(void *context)
+{
+  (void)context;
+  if (active_node == NULL) {
+    return false;
+  }
+  read_psr(FDCAN1);
+  bool seen = errors_seen;
+  errors_seen = false;
+  return seen;
 }
 
 void sb_h5_end(void)
@@ -234,7 +295,7 @@ RAM_CODE void sb_h5_irq(void)
    * brought us here. */
   bool fresh = (ir & FDCAN_IR_RF0N) && (can->RXF0S & FDCAN_RXF0S_F0FL) == 1;
 
-  if ((can->PSR & FDCAN_PSR_BO) && (can->CCCR & FDCAN_CCCR_INIT)) {
+  if ((read_psr(can) & FDCAN_PSR_BO) && (can->CCCR & FDCAN_CCCR_INIT)) {
     /* Bus-off: start again. The controller waits 128 x 11 recessive bits. */
     can->CCCR &= ~FDCAN_CCCR_INIT;
     bus_off_count++;
@@ -275,6 +336,11 @@ RAM_CODE void FDCAN1_IT0_IRQHandler(void)
 uint32_t sb_h5_bus_off_count(void)
 {
   return bus_off_count;
+}
+
+uint32_t sb_h5_unheard_count(void)
+{
+  return unheard_count;
 }
 
 /* ---- Clock and alarm for bus time: TIM5 --------------------------------------------- */
@@ -587,6 +653,8 @@ void sb_h5_port(sb_port_t *port)
   port->load = sb_h5_load;
   port->lock = sb_h5_lock;
   port->unlock = sb_h5_unlock;
+  port->bitrate = sb_h5_bitrate;
+  port->bus_errors = sb_h5_bus_errors;
   /* TIM5 is the clock for bus time, and its alarm. */
   clock_start();
   port->ticks = sb_h5_ticks;
