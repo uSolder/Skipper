@@ -123,9 +123,10 @@ int SkipperBusClass::begin()
     list[n++] = m->info;
   }
 
-  int found = sb_bus_assign(Bus.core(), list, n);
+  int found = sb_bus_find(Bus.core(), list, n);
 
   n = 0;
+  noInterrupts();   // nodeState() may run meanwhile
   for (SkipperBusModule *m = first; m != nullptr; m = m->next) {
     m->info = list[n++];
     m->connect();
@@ -133,5 +134,35 @@ int SkipperBusClass::begin()
       Bus.keepStarted(m->info.node_id);   // start it again if it reboots
     }
   }
+  interrupts();
+  Bus.onNodeState(nodeState);
   return found;
+}
+
+// A node booted: if it is a declared module, maybe one that came late or
+// claimed another node ID, point its PDOs at it. Bus then starts it.
+void SkipperBusClass::nodeState(uint8_t id, uint8_t state)
+{
+  if (state != SB_STATE_BOOTUP) {
+    return;
+  }
+  uint32_t serial = Bus.nodeSerial(id);
+  for (SkipperBusModule *m = SkipperBus.first; m != nullptr; m = m->next) {
+    sb_bus_module_t &info = m->info;
+    bool ours = serial != 0 && info.board_id == serial;
+    if (ours && (!info.found || info.node_id != id)) {
+      if (info.found) {
+        Bus.keepStarted(info.node_id, false);
+      }
+      info.node_id = id;
+      info.found = true;
+      m->connect();
+      Bus.keepStarted(id);
+    } else if (!ours && info.found && info.node_id == id) {
+      // Another board has this module's old ID: the module moved, or left.
+      Bus.keepStarted(id, false);
+      info.found = false;
+      m->connect();
+    }
+  }
 }

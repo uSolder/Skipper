@@ -308,6 +308,142 @@ static void set_state(sb_node_t *n, uint8_t state)
   }
 }
 
+/* Heartbeat and boot-up: the state, then our serial number, so every node
+ * knows which board is behind each node ID, and whether the ID is fixed. */
+static void heartbeat_frame(sb_node_t *n, sb_frame_t *f, uint8_t state)
+{
+  sb_frame_init(f, SB_COB_HEARTBEAT + n->node_id, SB_HEARTBEAT_LENGTH);
+  f->data[0] = state;
+  sb_put32(&f->data[1], n->identity[3]);
+  f->data[5] = n->fixed_id != 0 ? SB_HEARTBEAT_FIXED_ID : 0;
+}
+
+/* ---- Claiming a node ID -------------------------------------------------------- */
+
+static bool seen(sb_node_t *n, uint8_t id)
+{
+  return (n->claim.seen[id / 32] & (1UL << (id % 32))) != 0;
+}
+
+static void mark_seen(sb_node_t *n, uint8_t id)
+{
+  n->claim.seen[id / 32] |= 1UL << (id % 32);
+}
+
+/* The preferred ID if nobody has it, else the next free one after it. */
+static uint8_t pick_id(sb_node_t *n, uint8_t preferred)
+{
+  const uint8_t count = 128 - SB_FIRST_CLAIM_ID;
+  if (preferred < SB_FIRST_CLAIM_ID || preferred > 127) {
+    preferred = (uint8_t)(SB_FIRST_CLAIM_ID + n->identity[3] % count);
+  }
+  for (uint8_t i = 0; i < count; i++) {
+    uint8_t id = (uint8_t)(SB_FIRST_CLAIM_ID + (preferred - SB_FIRST_CLAIM_ID + i) % count);
+    if (!seen(n, id)) {
+      return id;
+    }
+  }
+  return SB_UNCONFIGURED;
+}
+
+static void claim_start(sb_node_t *n)
+{
+  uint32_t now = sb_now(n);
+  memset(n->claim.seen, 0, sizeof(n->claim.seen));
+  n->claim.active = true;
+  n->claim.since = now;
+  /* 0-63 ms more, so nodes that start together don't claim together. */
+  n->claim.wait = SB_CLAIM_LISTEN_MS + sb_random(n) % 64u;
+}
+
+/* Different on boards that start together: from the serial number and the
+ * fast clock, whose count at this moment differs from board to board. */
+uint32_t sb_random(sb_node_t *n)
+{
+  uint32_t mix = n->identity[3] ^ sb_now(n);
+  if (n->port.ticks != NULL) {
+    mix ^= n->port.ticks(n->port.context) * 0x9E3779B9UL;
+  }
+  mix ^= mix >> 16;
+  mix *= 0x85EBCA6BUL;
+  mix ^= mix >> 13;
+  return mix;
+}
+
+/* Send the heartbeat at the next sb_process(). */
+void sb_heartbeat_now(sb_node_t *n)
+{
+  n->heartbeat_last = sb_now(n) - n->heartbeat_ms;
+}
+
+static void claim_poll(sb_node_t *n)
+{
+  if (!n->claim.active || sb_now(n) - n->claim.since < n->claim.wait) {
+    return;
+  }
+  n->claim.active = false;
+  uint8_t id = pick_id(n, n->claim.preferred);
+  if (!valid_id(id)) {
+    claim_start(n);   /* every ID taken: listen again */
+    return;
+  }
+  n->pending_id = id;
+  if (n->stored.node_id != id && n->port.save != NULL) {
+    n->stored.node_id = id;
+    sb_store_write(n);
+  }
+  sb_reset_communication(n);
+}
+
+/* Another node sends heartbeats with our claimed ID: the lower serial
+ * number keeps it. A node with a fixed ID, or one that doesn't say who it
+ * is (plain CANopen), always keeps it. */
+static void claim_conflict(sb_node_t *n, const sb_frame_t *f)
+{
+  int order = 1;
+  if (f->length >= SB_HEARTBEAT_LENGTH && !(f->data[5] & SB_HEARTBEAT_FIXED_ID)) {
+    uint32_t theirs = sb_get32(&f->data[1]);
+    order = n->identity[3] < theirs ? -1 : n->identity[3] > theirs ? 1 : 0;
+  }
+  if (order < 0) {
+    n->heartbeat_last = sb_now(n) - n->heartbeat_ms;   /* ours: tell them now */
+    return;
+  }
+  if (order == 0) {
+    return;   /* the same serial number twice: nothing to decide on */
+  }
+  uint8_t old = n->node_id;
+  uint8_t id = pick_id(n, (uint8_t)(old + 1));
+  n->claim.preferred = id;
+  n->pending_id = id;
+  if (valid_id(id) && n->port.save != NULL) {
+    n->stored.node_id = id;
+    sb_store_write(n);
+  }
+  sb_reset_communication(n);   /* boots with the new ID, or claims again */
+}
+
+uint8_t sb_find_node(sb_node_t *n, uint32_t serial)
+{
+  if (serial == n->identity[3] && valid_id(n->node_id)) {
+    return n->node_id;
+  }
+#if SB_HEARTBEAT_WATCH
+  /* A node that just moved is under its old ID for a moment too. */
+  uint8_t best = 0;
+  uint32_t now = sb_now(n);
+  for (uint8_t id = 1; id < 128; id++) {
+    if (n->remote_state[id] != SB_STATE_OFFLINE && n->remote_serial[id] == serial
+        && (best == 0 || now - n->remote_last[id] < now - n->remote_last[best])) {
+      best = id;
+    }
+  }
+  return best;
+#else
+  return 0;
+#endif
+}
+
 void sb_reset_communication(sb_node_t *n)
 {
   sb_lock(n);
@@ -339,12 +475,14 @@ void sb_reset_communication(sb_node_t *n)
   if (!valid_id(n->node_id)) {
     n->node_id = SB_UNCONFIGURED;
     set_state(n, SB_STATE_UNCONFIGURED);
+    if (n->fixed_id == 0) {
+      claim_start(n);
+    }
     return;
   }
 
   sb_frame_t f;
-  sb_frame_init(&f, SB_COB_HEARTBEAT + n->node_id, 1);
-  f.data[0] = SB_STATE_BOOTUP;
+  heartbeat_frame(n, &f, SB_STATE_BOOTUP);
   sb_queue(n, &f);
   /* The boot-up message counts as the first heartbeat. */
   n->heartbeat_last = now;
@@ -367,20 +505,29 @@ void sb_start(sb_node_t *n, uint8_t id)
   } else {
     n->fixed_id = 0;
     n->lss.enabled = true;
-    n->pending_id = valid_id(n->stored.node_id) ? n->stored.node_id : SB_UNCONFIGURED;
+    n->node_id = SB_UNCONFIGURED;
+    n->pending_id = SB_UNCONFIGURED;   /* listen first, then claim */
+    n->claim.preferred = n->stored.node_id;
   }
   n->sniffer = false;
+  n->silent = false;
   n->started = true;
+  if (sb_rate_start(n)) {
+    return;   /* the rest once the bit rate is found */
+  }
   sb_reset_communication(n);
 }
 
-void sb_start_sniffer(sb_node_t *n)
+void sb_start_sniffer(sb_node_t *n, bool silent)
 {
+  store_load(n);   /* the bit rate found last */
   n->sniffer = true;
+  n->silent = silent;
   n->lss.enabled = false;
   n->node_id = SB_UNCONFIGURED;
   n->state = SB_STATE_UNCONFIGURED;
   n->started = true;
+  sb_rate_start(n);
 }
 
 static void nmt_receive(sb_node_t *n, const sb_frame_t *f)
@@ -436,26 +583,30 @@ uint8_t sb_remote_state(sb_node_t *n, uint8_t id)
 
 static void heartbeat_receive(sb_node_t *n, uint8_t id, const sb_frame_t *f)
 {
-#if SB_HEARTBEAT_WATCH
   if (f->length < 1) {
     return;
   }
-  uint8_t state = f->data[0] & 0x7F;
-  uint8_t old = n->remote_state[id];
+  mark_seen(n, id);
+#if SB_HEARTBEAT_WATCH
+  n->remote_serial[id] = f->length >= SB_HEARTBEAT_LENGTH ? sb_get32(&f->data[1]) : 0;
+#endif
   if (id == n->node_id) {
     /* We never receive our own frames: another node has our ID. */
-    if (!n->collision_reported) {
+    if (n->fixed_id == 0) {
+      claim_conflict(n, f);
+    } else if (!n->collision_reported) {
       n->collision_reported = sb_emcy(n, SB_EMCY_ID_COLLISION, id);
     }
   }
+#if SB_HEARTBEAT_WATCH
+  uint8_t state = f->data[0] & 0x7F;
+  uint8_t old = n->remote_state[id];
   n->remote_last[id] = sb_now(n);
   n->remote_state[id] = state == SB_STATE_BOOTUP ? SB_STATE_PRE_OPERATIONAL : state;
   /* remote_state[own ID] set means another node uses our ID. */
   if (n->on_remote_state && id != n->node_id && (state == SB_STATE_BOOTUP || state != old)) {
     n->on_remote_state(n, id, state);
   }
-#else
-  (void)n; (void)id; (void)f;
 #endif
 }
 
@@ -551,6 +702,9 @@ bool sb_send(sb_node_t *n, const sb_frame_t *f)
 bool sb_queue(sb_node_t *n, const sb_frame_t *f)
 {
   bool ok = true;
+  if (n->rate.searching) {
+    return false;   /* not on the bus yet */
+  }
   sb_lock(n);
   if (n->tx_head != n->tx_tail || !n->port.send(n->port.context, f)) {
     uint16_t next = (uint16_t)((n->tx_head + 1) % SB_TX_QUEUE);
@@ -587,6 +741,9 @@ void sb_receive(sb_node_t *n, const sb_frame_t *f)
 
 static void dispatch(sb_node_t *n, const sb_frame_t *f)
 {
+  if (!f->extended && f->id == SB_COB_BITRATE) {
+    sb_rate_receive(n, f);   /* sniffers follow it too */
+  }
   if (n->sniffer || f->extended) {
     if (n->on_frame) {
       n->on_frame(n, f);
@@ -613,6 +770,11 @@ static void dispatch(sb_node_t *n, const sb_frame_t *f)
   if (id == n->time.cob) {
     sb_time_receive(n, f);   /* and on: a PDO may use it too */
   }
+  /* Heartbeats too: they show which IDs are taken while we claim one. */
+  if (id > SB_COB_HEARTBEAT && id <= SB_COB_HEARTBEAT + 127) {
+    heartbeat_receive(n, (uint8_t)(id - SB_COB_HEARTBEAT), f);
+    return;
+  }
   if (!valid_id(n->node_id)) {
     /* Unconfigured: only LSS, and raw CAN for the application. */
     if (user_id(f) && n->on_frame) {
@@ -622,10 +784,6 @@ static void dispatch(sb_node_t *n, const sb_frame_t *f)
   }
   if (id == SB_COB_NMT) {
     nmt_receive(n, f);
-    return;
-  }
-  if (id > SB_COB_HEARTBEAT && id <= SB_COB_HEARTBEAT + 127) {
-    heartbeat_receive(n, (uint8_t)(id - SB_COB_HEARTBEAT), f);
     return;
   }
   if (id > SB_COB_EMCY && id <= SB_COB_EMCY + 127) {
@@ -685,11 +843,18 @@ void sb_process(sb_node_t *n)
   if (!n->started) {
     return;
   }
+  if (sb_rate_poll(n)) {
+    sb_time_poll(n);   /* bus time keeps counting while searching */
+    return;
+  }
   while (n->rx_tail != n->rx_head) {
     dispatch(n, &n->rx[n->rx_tail]);
     n->rx_tail = (uint16_t)((n->rx_tail + 1) % SB_RX_QUEUE);
   }
 
+  if (!n->sniffer) {
+    claim_poll(n);
+  }
   uint32_t now = sb_now(n);
   if (!n->sniffer && valid_id(n->node_id)) {
     if (n->rx_dropped && !n->rx_overflow_reported) {
@@ -697,8 +862,7 @@ void sb_process(sb_node_t *n)
     }
     if (n->heartbeat_ms && now - n->heartbeat_last >= n->heartbeat_ms) {
       sb_frame_t f;
-      sb_frame_init(&f, SB_COB_HEARTBEAT + n->node_id, 1);
-      f.data[0] = n->state;
+      heartbeat_frame(n, &f, n->state);
       if (sb_queue(n, &f)) {
         n->heartbeat_last = now;
       }

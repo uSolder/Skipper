@@ -183,15 +183,30 @@ Under *File > Examples > Skipper*, using plain Arduino functions:
 * **SDCard**: logs a line to the microSD card every second; read, delete or
   pause the log from the Serial Monitor. Needs the STM32duino STM32SD library.
 * **SerialPorts**: connects UART header 1 to the Serial Monitor.
-* **BusSync**: Skippers on the Skipper bus blink their LEDs together. Turn
-  on DIP switch 0 on one board to make it the bus manager.
+* **Bus**: the same sketch on two or more Skippers on the Skipper bus. They
+  blink their LEDs together on bus time, send each other their DIP switch
+  setting, and print who is on the bus. DIP switch 0 on makes a board's
+  clock the one the others follow.
 
 ## The Skipper bus: SkipperBus and SkipperBusCore
 
-Skipper bus modules talk the Skipper bus protocol over CAN FD: 500 kbit/s
-with a 5 Mbit/s data phase. A Skipper is the bus manager: it gives the modules their node
-IDs, starts them and watches their heartbeats. The bus needs a 120 ohm
-terminator at each end; Skipper has none on board.
+Skipper bus modules talk the Skipper bus protocol over CAN FD, by default
+at 100 kbit/s with a 1 Mbit/s data phase, slow so it works on any wiring. A Skipper can be the bus
+manager: it finds the modules, starts them and watches their heartbeats. Every board picks its own node ID; its real name is the board
+ID (from the chip's unique ID), which it sends in every heartbeat. The bus needs a 120 ohm terminator at each end;
+Skipper has none on board.
+
+No board sets the bit rate. Every board finds it: it listens on each rate
+of a table of eight in turn, without sending, and joins at the one it
+hears others on, starting with the rate it used last. On a running bus
+that takes a fraction of a second; on a quiet bus a board starts at its
+last rate (100k/1M the first time) after about 2.5 s. Any board can move
+the whole bus to another pair from the table, from 100 kbit/s / 1 Mbit/s
+up to 1 Mbit/s / 5 Mbit/s (see
+[SKIPPER_BUS.md](libraries/SkipperBusCore/SKIPPER_BUS.md#bit-rates)):
+`Bus.setBusRate(1000000, 5000000)`. Every board switches 200 ms later and
+remembers it; if the asking board then hears nobody, it goes back to the
+rate it had.
 
 **SkipperBus** picks modules by the board ID printed on them:
 
@@ -212,13 +227,17 @@ void loop() {
 }
 ```
 
-* Modules get node IDs 2, 3, 4 ... in the order they are declared. They
-  keep their ID in flash, so after the first start `begin()` takes about
-  0.3 s. Modules on the bus that aren't declared are left without an ID.
+* Modules claim their own node IDs (2-127) and SkipperBus finds them by
+  board ID. `begin()` returns as soon as every declared module has been
+  heard: at once if they're running, about half a second if they start
+  with the manager. Modules on the bus that aren't declared are left alone.
+* A module claims the same node ID as last time if it's free, and moves to
+  another if two boards clash; `sensor.nodeId()` is the one it has now.
 * `sensor.send(1, value, 100)` sends `value` to the module's PDO 1 every
   100 ms. `sensor.read(index, sub, value)` / `write(...)` wait for the
   answer.
-* A module that reboots is started again automatically.
+* A module that reboots, turns up late or moves to another node ID is found
+  and started again automatically.
 
 **SkipperBusCore** is the protocol stack underneath, as a `Bus` object. Use it to make a Skipper a module itself, or for anything
 SkipperBus doesn't cover:
@@ -227,20 +246,34 @@ SkipperBus doesn't cover:
 Bus.transmitPDO(1, status, 100);    // send status every 100 ms
 Bus.receivePDO(1, led);             // led follows the manager
 Bus.entry(0x2001, 0, blinkMs);      // readable and writable over the bus
-Bus.begin();                        // node ID from the manager
+Bus.begin();                        // claims a free node ID
 ```
 
 * Manager: `beginManager()`, `start(node)`, `stop(node)`, `online(node)`,
   `read(node, index, sub, value)`, `write(...)`, `readBytes()` /
-  `writeBytes()` for long data, `lssFind()` / `lssAssign()`.
+  `writeBytes()` for long data, `findNode(boardId)` / `nodeSerial(node)`,
+  `onNodeState()`.
 * Emergencies: `emergency(code, info)`, `clearEmergency()`, and
   `emergencyAvailable()` / `readEmergency()` for those from other nodes.
 * Raw CAN on the IDs the protocol doesn't use (0x680-0x6DF and every 29-bit ID):
   `send()`, `sendExtended()`, `available()`, `read()`.
 * `beginSniffer()` receives every frame on the bus.
+* `bitRate()` / `dataBitRate()`: the rate the bus runs at, 0 while the board
+  is still looking for it. `setBusRate(nominal, data)` moves the whole bus.
 * Bus time: `Bus.micros()` is the same on every board, kept in step by the
-  manager. `timeSynced()` and `timeSinceSync()` tell whether the manager's
-  time is arriving. Without a manager it keeps counting.
+  time producer. `timeSynced()` and `timeSinceSync()` tell whether its time
+  is arriving. Without one it keeps counting.
+* Who produces the time is elected: the best time source on the bus. The
+  every board is one by default (priority 200, crystal, 20 ppm; the manager
+  128), so the bus always has a clock. Set it with
+  `timeSource(priority, clockClass, ppm)`, lower priority winning, e.g.
+  `Bus.timeSource(10, SB_CLOCK_LOCKED, 0.1)` on a GPS module. A better
+  source takes over after 2 s; if the producer goes, the next best takes
+  over within about 300 ms, without a jump. `timeProducer()` says whether
+  this board produces.
+* `setTime(busMicros)` on the producer moves the bus time. Every board
+  follows at the next SYNC and calls `onTimeStep(fn)` with how far its time
+  jumped, in µs.
 * Timers on bus time: `Bus.at(time, fn)` and `Bus.every(period, start, fn)`
   run `fn(time)` from an interrupt at that bus time (µs), within about
   0.3 µs, so every board runs it together. `time` is the bus time it was
@@ -253,8 +286,8 @@ Bus.begin();                        // node ID from the manager
 * The core (`src/core`) is plain C with no HAL, and builds bare-metal for
   module firmware; `src/port` has the STM32H5 driver.
 
-Example: *Skipper* **BusSync**. Load it on every board and turn on DIP
-switch 0 on one of them; the LEDs then blink together.
+Example: *Skipper* **Bus**. Load it on every board; the LEDs blink
+together, and the Serial Monitor shows the messages and who is on the bus.
 
 The protocol details (CAN IDs, USDO, EMCY and LSS layouts, what the manager
 does at start) are in
@@ -307,9 +340,6 @@ CAN.broadcast(0x300, status, 100);      // status is sent every 100 ms
   IDs, `stopListening(id)`, `stopBroadcast(id)`, `filter(id, mask)`,
   `onReceive(function)`, `end()`. Up to 16 `listen()` and 16 `broadcast()`
   IDs. Periodic broadcasts run from the 1 ms SysTick interrupt.
-
-Examples under *File > Examples > SkipperCAN*: **CANSend** / **CANReceive**,
-and **CANBroadcast** / **CANListen**. Load one of each pair on two boards.
 
 ## Layout
 

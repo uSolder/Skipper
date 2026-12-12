@@ -27,6 +27,12 @@ typedef struct {
   uint32_t offset;
   bool alarm_set, alarm_pending;
   uint32_t alarm_ticks;
+  /* Bit rate (with port.bitrate): frames only reach nodes at the sender's
+   * rate; at any other rate they are errors. */
+  int rate;
+  uint8_t mode;
+  bool errors;
+  int bad_sends;   /* tried to send while not SB_CAN_NORMAL */
 } sim_t;
 
 static sim_t sims[MAX_NODES];
@@ -49,6 +55,11 @@ static int failures, checks;
       printf("  FAIL line %d: %s\n", __LINE__, #cond);                                 \
     }                                                                                  \
   } while (0)
+
+static uint32_t sb_get32_test(const uint8_t *p)
+{
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 
 /* ---- Simulated port ------------------------------------------------------------ */
 
@@ -74,6 +85,10 @@ static bool sim_send(void *ctx, const sb_frame_t *f)
   sim_t *s = ctx;
   if (!s->on_bus || bus_count >= 512) {
     return s->on_bus ? false : true;
+  }
+  if (s->mode != SB_CAN_NORMAL) {
+    s->bad_sends++;
+    return true;
   }
   /* Real CAN FD pads to the next frame size with zeros. */
   sb_frame_t padded = *f;
@@ -206,6 +221,10 @@ static void step(void)
       sb_transmitted(&sims[from[i]].node, ticks_at(&sims[from[i]], at));
     }
     for (int k = 0; k < sim_count; k++) {
+      if (k != from[i] && sims[k].on_bus && sims[k].rate != sims[from[i]].rate) {
+        sims[k].errors = true;
+        continue;
+      }
       if (k != from[i] && sims[k].on_bus) {
         f.flags = 0;
         if (sims[k].clock) {
@@ -269,6 +288,42 @@ static sb_node_t *power_cycle(int index)
   sb_init(&s->node, &port);
   sb_set_identity(&s->node, identity[0], identity[1], identity[2], identity[3]);
   return &s->node;
+}
+
+static bool sim_bitrate(void *ctx, uint32_t nominal, uint32_t data, uint8_t mode)
+{
+  sim_t *s = ctx;
+  s->rate = sb_bitrate_find(nominal, data);
+  s->mode = mode;
+  return s->rate >= 0;
+}
+
+static bool sim_bus_errors(void *ctx)
+{
+  sim_t *s = ctx;
+  bool seen = s->errors;
+  s->errors = false;
+  return seen;
+}
+
+/* The node sets its controller's bit rate (and searches for the bus's). */
+static void with_bitrate(sb_node_t *n)
+{
+  n->port.bitrate = sim_bitrate;
+  n->port.bus_errors = sim_bus_errors;
+}
+
+/* Run until the node has a bit rate; ms it took, or -1. */
+static int run_until_rate(sb_node_t *n, int index, uint32_t limit)
+{
+  uint32_t start = now_ms;
+  while (now_ms - start < limit) {
+    if (sb_bitrate(n) == index) {
+      return (int)(now_ms - start);
+    }
+    step();
+  }
+  return -1;
 }
 
 static void reset_sim(void)
@@ -538,116 +593,273 @@ static void test_pdo_link(void)
   CHECK(in == 777);
 }
 
-static void test_lss(void)
+static bool distinct_ids(int first, int count)
 {
-  printf("LSS fastscan and node ID assignment\n");
+  for (int i = first; i < first + count; i++) {
+    uint8_t id = sims[i].node.node_id;
+    if (id < SB_FIRST_CLAIM_ID || id > 127) {
+      return false;
+    }
+    for (int k = first; k < i; k++) {
+      if (sims[k].node.node_id == id) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static void test_claim(void)
+{
+  printf("Claiming node IDs\n");
+  reset_sim();
+  sb_node_t *mgr = add_node(1, 0x1111);
+  mgr->on_emcy = on_emcy;
+  emcy_count = 0;
+  sb_start(mgr, 1);
+  /* Five modules start together; two have serials that hash to the same ID. */
+  uint32_t serials[5] = { 0x1234ABCD, 0x1234ABCE, 0x00000001, 0x00000001 + 126, 0xFFFFFFFF };
+  for (int i = 0; i < 5; i++) {
+    add_node(0x10, serials[i]);
+  }
+  for (int i = 1; i <= 5; i++) {
+    sb_start(&sims[i].node, 0);
+    CHECK(sims[i].node.node_id == SB_UNCONFIGURED && sims[i].node.state == SB_STATE_UNCONFIGURED);
+  }
+  uint32_t start = now_ms;
+  run(SB_CLAIM_LISTEN_MS + 64 + 5);
+  printf("  5 modules starting together: IDs after %u ms:", (unsigned)(now_ms - start));
+  for (int i = 1; i <= 5; i++) {
+    printf(" %u", sims[i].node.node_id);
+  }
+  printf("\n");
+  CHECK(distinct_ids(1, 5));
+  run(300);
+  CHECK(distinct_ids(1, 5));
+  for (int i = 1; i <= 5; i++) {
+    sb_node_t *m = &sims[i].node;
+    CHECK(m->state == SB_STATE_PRE_OPERATIONAL && m->stored.node_id == m->node_id);
+    CHECK(sb_find_node(mgr, serials[i - 1]) == m->node_id);
+  }
+  CHECK(sb_find_node(mgr, 0x5555) == 0);
+  CHECK(emcy_count == 0);
+
+  /* The heartbeat says who sent it. */
+  const sb_frame_t *hb = sent(SB_COB_HEARTBEAT + sims[1].node.node_id, -1);
+  CHECK(hb != NULL && hb->length == SB_HEARTBEAT_LENGTH && sb_get32_test(&hb->data[1]) == 0x1234ABCD
+        && hb->data[5] == 0);
+
+  /* Power cycled, they come back with the same IDs, whatever the order. */
+  uint8_t ids[6];
+  for (int i = 1; i <= 5; i++) {
+    ids[i] = sims[i].node.node_id;
+  }
+  for (int i = 5; i >= 1; i--) {
+    power_cycle(i);
+    sb_start(&sims[i].node, 0);
+    run(7);
+  }
+  run(SB_CLAIM_LISTEN_MS + 64);
+  for (int i = 1; i <= 5; i++) {
+    CHECK(sims[i].node.node_id == ids[i]);
+  }
+
+  /* A module that kept another's ID in flash (it was away while the other
+   * took it) hears it in use and claims another. */
+  sims[1].on_bus = false;
+  power_cycle(1);
+  sims[1].node.stored.node_id = ids[2];
+  sb_store_write(&sims[1].node);
+  power_cycle(1);
+  sims[1].on_bus = true;
+  sb_start(&sims[1].node, 0);
+  run(SB_CLAIM_LISTEN_MS + 64 + 5);
+  CHECK(sims[1].node.node_id != ids[2] && distinct_ids(1, 5));
+  CHECK(sims[2].node.node_id == ids[2]);
+
+  /* Two nodes on the same ID (here set by LSS, as if claimed together):
+   * the lower identity keeps it, the other moves. */
+  sb_node_t *low = &sims[3].node, *high = &sims[4].node;   /* serials 1 and 127 */
+  high->pending_id = low->node_id;
+  sb_reset_communication(high);
+  CHECK(high->node_id == low->node_id);
+  run(250);
+  CHECK(low->node_id == ids[3] && high->node_id != ids[3] && distinct_ids(1, 5));
+  CHECK(high->stored.node_id == high->node_id);
+  CHECK(sb_find_node(mgr, 1) == ids[3] && sb_find_node(mgr, 127) == high->node_id);
+  CHECK(emcy_count == 0);
+
+  /* A node with a fixed ID keeps it, even against a lower identity. */
+  sb_node_t *fixed = add_node(0x20, 0x00000000);   /* the lowest identity there is */
+  (void)fixed;
+  sb_node_t *claimer = &sims[3].node;
+  uint8_t taken = claimer->node_id;
+  sb_start(&sims[6].node, taken);
+  run(250);
+  CHECK(sims[6].node.node_id == taken && claimer->node_id != taken && distinct_ids(1, 5));
+
+  /* A stored manager ID (from an old assignment) is never claimed. */
+  sims[2].node.stored.node_id = SB_MANAGER_ID;
+  sb_store_write(&sims[2].node);
+  power_cycle(2);
+  sb_start(&sims[2].node, 0);
+  run(SB_CLAIM_LISTEN_MS + 64 + 5);
+  CHECK(sims[2].node.node_id >= SB_FIRST_CLAIM_ID && distinct_ids(1, 5));
+}
+
+/* Store a bit rate in a node's flash, as if it ran there last time. */
+static sb_node_t *stored_at(int index, int rate)
+{
+  sb_node_t *n = power_cycle(index);
+  sb_set_bitrate(n, rate);
+  sb_start(n, 0);
+  n = power_cycle(index);
+  n->auto_start = true;
+  return n;
+}
+
+static void test_bitrate_change(void)
+{
+  printf("Changing the bit rate, nobody in charge\n");
+  reset_sim();
+  srand(3);
+  sb_node_t *n[3];
+  for (int i = 0; i < 3; i++) {
+    n[i] = add_node(2, 0xA000u + (uint32_t)i);
+    with_bitrate(n[i]);
+    n[i]->auto_start = true;
+  }
+  for (int i = 0; i < 3; i++) {
+    sb_start(n[i], 0);
+  }
+
+  /* A cold bus: everyone searches, hears nothing, and joins at the default. */
+  int ms = run_until_rate(n[0], 0, 4000);
+  printf("  cold start: joined in %d ms\n", ms);
+  CHECK(ms >= (SB_BITRATE_COUNT - 1) * SB_BITRATE_LISTEN_MS);
+  run(1000);
+  uint8_t ids[3];
+  for (int i = 0; i < 3; i++) {
+    CHECK(sb_bitrate(n[i]) == 0 && n[i]->state == SB_STATE_OPERATIONAL);
+    ids[i] = n[i]->node_id;
+  }
+  CHECK(sb_find_node(n[0], 0xA001) == ids[1] && sb_find_node(n[2], 0xA000) == ids[0]);
+
+  /* Any node moves the bus: everyone switches together, keeps its node ID. */
+  CHECK(!sb_bitrate_request(n[0], SB_BITRATE_COUNT));
+  CHECK(sb_bitrate_request(n[1], 3));
+  run(SB_BITRATE_SWITCH_MS - 10);
+  CHECK(sb_bitrate(n[0]) == 0 && sb_bitrate(n[2]) == 0);
+  run(20);
+  for (int i = 0; i < 3; i++) {
+    CHECK(sb_bitrate(n[i]) == 3);
+  }
+  run(SB_BITRATE_CONFIRM_MS + 100);
+  for (int i = 0; i < 3; i++) {
+    CHECK(sb_bitrate(n[i]) == 3 && n[i]->stored.bitrate == 3);
+    CHECK(n[i]->node_id == ids[i] && n[i]->state == SB_STATE_OPERATIONAL);
+    CHECK(sims[i].bad_sends == 0);
+  }
+  CHECK(sb_remote_state(n[0], ids[2]) == SB_STATE_OPERATIONAL);
+
+  /* Nobody follows: the requester goes back to the last rate it heard. */
+  sims[1].on_bus = sims[2].on_bus = false;
+  CHECK(sb_bitrate_request(n[0], 5));
+  run(SB_BITRATE_SWITCH_MS + 10);
+  CHECK(sb_bitrate(n[0]) == 5 && n[0]->stored.bitrate == 5);
+  run(SB_BITRATE_CONFIRM_MS - 50);
+  CHECK(sb_bitrate(n[0]) == 5);
+  run(100);
+  CHECK(sb_bitrate(n[0]) == 3 && n[0]->stored.bitrate == 3);
+  sims[1].on_bus = sims[2].on_bus = true;
+  run(500);
+  CHECK(sb_bitrate(n[1]) == 3 && sb_remote_state(n[0], ids[1]) == SB_STATE_OPERATIONAL);
+
+  /* A node that missed the request finds the new rate by searching. */
+  sims[2].on_bus = false;
+  CHECK(sb_bitrate_request(n[0], 1));
+  run(SB_BITRATE_SWITCH_MS + SB_BITRATE_CONFIRM_MS);
+  CHECK(sb_bitrate(n[0]) == 1 && sb_bitrate(n[1]) == 1 && sb_bitrate(n[2]) == 3);
+  sims[2].on_bus = true;
+  ms = run_until_rate(n[2], 1, SB_BITRATE_LOST_MS + SB_BITRATE_COUNT * SB_BITRATE_LISTEN_MS + 600);
+  printf("  missed the request: found the new rate in %d ms\n", ms);
+  CHECK(ms > 0);
+  CHECK(sb_bitrate(n[0]) == 1 && sb_bitrate(n[1]) == 1);
+
+  /* Two boards stored at different rates start together: they meet. */
+  uint32_t worst = 0;
+  for (int seed = 0; seed < 20; seed++) {
+    srand((unsigned)seed);
+    sims[2].on_bus = false;
+    n[0] = stored_at(0, 3);
+    n[1] = stored_at(1, 5);
+    sims[0].bad_sends = sims[1].bad_sends = 0;
+    now_ms += (uint32_t)(rand() % 50);
+    sb_start(n[0], 0);
+    now_ms += (uint32_t)(rand() % 50);
+    sb_start(n[1], 0);
+    uint32_t start = now_ms;
+    while (now_ms - start < 15000
+           && !(sb_bitrate(n[0]) >= 0 && sb_bitrate(n[0]) == sb_bitrate(n[1])
+                && sb_find_node(n[0], 0xA001) != 0 && sb_find_node(n[1], 0xA000) != 0)) {
+      step();
+    }
+    if (now_ms - start > worst) {
+      worst = now_ms - start;
+    }
+    CHECK(now_ms - start < 15000);
+    CHECK(sims[0].bad_sends == 0 && sims[1].bad_sends == 0);
+  }
+  printf("  stored at different rates, started together: met within %u ms\n", (unsigned)worst);
+}
+
+static void test_find(void)
+{
+  printf("Finding modules by board ID\n");
   reset_sim();
   sb_node_t *mgr = add_node(1, 0x1111);
   add_node(0x10, 0x1234ABCD);
-  add_node(0x10, 0x1234ABCE);   /* same product, serial one apart */
+  add_node(0x10, 0x1234ABCE);
   add_node(0x20, 0x00000001);
+  mgr->auto_start = true;
   sb_start(mgr, 1);
   for (int i = 1; i < 4; i++) {
     sb_start(&sims[i].node, 0);
-    CHECK(sims[i].node.state == SB_STATE_UNCONFIGURED);
   }
-  run(5);
 
-  /* Fastscan finds each unconfigured node once. */
-  uint32_t id[4];
-  int found = 0;
-  uint32_t serials = 0;
-  while (sb_lss_fastscan(mgr, id)) {
-    found++;
-    serials ^= id[3];
-    CHECK(id[0] == SB_VENDOR_ID_DEFAULT && id[2] == 0x00010000);
-  }
-  CHECK(found == 3);
-  CHECK(serials == (0x1234ABCDu ^ 0x1234ABCEu ^ 1u));
-  sb_lss_switch_global(mgr, false);
-
-  /* Declared: 0x1234ABCE then 0x00000001. 0x1234ABCD isn't declared. */
+  /* Started with the manager: found once they have claimed their IDs. */
   sb_bus_module_t modules[3] = { { .board_id = 0x1234ABCE }, { .board_id = 0x00000001 }, { .board_id = 0x5555 } };
   uint32_t start = now_ms;
-  long frames = bus_total;
-  int online = sb_bus_assign(mgr, modules, 3);
-  printf("  first assignment: %u ms, %ld frames\n", now_ms - start, bus_total - frames);
+  int online = sb_bus_find(mgr, modules, 2);
+  printf("  modules starting with the manager: %u ms\n", (unsigned)(now_ms - start));
   CHECK(online == 2);
-  CHECK(modules[0].found && modules[0].node_id == 2 && modules[0].identity[1] == 0x10);
-  CHECK(modules[1].found && modules[1].node_id == 3);
-  CHECK(!modules[2].found);
-  CHECK(sims[2].node.node_id == 2 && sims[3].node.node_id == 3);
-  CHECK(sims[1].node.node_id == SB_UNCONFIGURED && sims[1].node.state == SB_STATE_UNCONFIGURED);
+  CHECK(modules[0].found && modules[0].node_id == sims[2].node.node_id && modules[0].identity[1] == 0x10);
+  CHECK(modules[1].found && modules[1].node_id == sims[3].node.node_id && modules[1].identity[1] == 0x20);
   run(5);
   CHECK(sims[2].node.state == SB_STATE_OPERATIONAL && sims[3].node.state == SB_STATE_OPERATIONAL);
-  CHECK(sims[2].node.stored.node_id == 2 && sims[3].node.stored.node_id == 3);
+  CHECK(sims[1].node.state == SB_STATE_PRE_OPERATIONAL);   /* not declared: left alone */
 
-  /* Power cycle everything: the modules come back with their stored IDs and
-   * the manager takes the fast path. */
-  for (int i = 1; i < 4; i++) {
-    power_cycle(i);
-    sb_start(&sims[i].node, 0);
-  }
-  CHECK(sims[2].node.node_id == 2 && sims[3].node.node_id == 3 && sims[1].node.node_id == SB_UNCONFIGURED);
-  run(5);
+  /* All running: found at once. */
   start = now_ms;
-  frames = bus_total;
-  int saves = sims[2].saves;
-  online = sb_bus_assign(mgr, modules, 2);
-  printf("  after power cycle: %u ms, %ld frames\n", now_ms - start, bus_total - frames);
-  CHECK(online == 2);
-  CHECK(sims[2].saves == saves);   /* nothing rewritten */
-  CHECK(now_ms - start < 400);
+  online = sb_bus_find(mgr, modules, 2);
+  printf("  modules running: %u ms\n", (unsigned)(now_ms - start));
+  CHECK(online == 2 && now_ms - start < 50);
 
-  /* A declared module missing: one fastscan pass over the unconfigured
-   * node, nothing stored. */
+  /* One missing: the others are found, after the wait. */
   start = now_ms;
-  online = sb_bus_assign(mgr, modules, 3);
-  printf("  with a module missing: %u ms\n", now_ms - start);
-  CHECK(online == 2 && sims[2].saves == saves && sims[1].saves == 0);
+  online = sb_bus_find(mgr, modules, 3);
+  printf("  with a module missing: %u ms\n", (unsigned)(now_ms - start));
+  CHECK(online == 2 && !modules[2].found && modules[2].node_id == 0);
 
-  /* Reorder the declaration: IDs follow. */
-  sb_bus_module_t swapped[2] = { { .board_id = 0x00000001 }, { .board_id = 0x1234ABCE } };
-  online = sb_bus_assign(mgr, swapped, 2);
-  CHECK(online == 2);
-  CHECK(sims[3].node.node_id == 2 && sims[2].node.node_id == 3);
-  run(5);
-  CHECK(sims[3].node.state == SB_STATE_OPERATIONAL);
-
-  /* A module that was configured but is no longer declared ends up
-   * unconfigured, stored that way. */
-  sb_bus_module_t one[1] = { { .board_id = 0x1234ABCE } };
-  online = sb_bus_assign(mgr, one, 1);
-  CHECK(online == 1 && sims[2].node.node_id == 2);
-  CHECK(sims[3].node.node_id == SB_UNCONFIGURED && sims[3].node.stored.node_id == SB_UNCONFIGURED);
-
-  /* A reboot of a module shows up as a boot-up. */
+  /* A module that reboots shows up as a boot-up. */
   bootup_events = 0;
   mgr->on_remote_state = on_remote;
   power_cycle(2);
   sb_start(&sims[2].node, 0);
-  run(5);
-  CHECK(bootup_events == 1 && sims[2].node.node_id == 2);
+  run(SB_CLAIM_LISTEN_MS + 64 + 5);
+  CHECK(bootup_events == 1 && sims[2].node.node_id == modules[0].node_id);
 }
 
-static void test_id_conflict(void)
-{
-  printf("Node with the manager's ID\n");
-  reset_sim();
-  sb_node_t *mgr = add_node(1, 0x1111);
-  sb_node_t *a = add_node(2, 0xAB);
-  sb_start(mgr, 1);
-  /* Store ID 1 in the module, as if a previous manager had done it. */
-  a->stored.node_id = 1;
-  sb_store_write(a);
-  a = power_cycle(1);
-  sb_start(a, 0);
-  CHECK(a->node_id == 1);
-  run(5);
-  sb_bus_module_t modules[1] = { { .board_id = 0xAB } };
-  CHECK(sb_bus_assign(mgr, modules, 1) == 1);
-  CHECK(sims[1].node.node_id == 2);
-}
 
 static void test_usdo_sizes(void)
 {
@@ -882,7 +1094,7 @@ static void test_bus_time(void)
   run(5);
   CHECK(sent(SB_COB_SYNC, -1) != NULL && sent(SB_COB_SYNC, -1)->length == 0);
   const sb_frame_t *t = sent(SB_COB_BUS_TIME, -1);
-  CHECK(t != NULL && t->length == 8);
+  CHECK(t != NULL && t->length == sb_dlc_length(SB_TIME_LENGTH) && t->data[16] == 0);
   CHECK(sb_time_synced(fast) && sb_time_synced(slow));
   CHECK(fast->time.steps == 1);
   CHECK(sb_time_since_sync(mgr) == 0);
@@ -1097,19 +1309,243 @@ static void test_timers(void)
   stamp_jitter_ns = 0;
 }
 
+static void test_bitrate(void)
+{
+  printf("Finding the bus's bit rate\n");
+  reset_sim();
+  sb_node_t *mgr = add_node(1, 0x1111);
+  sb_node_t *a = add_node(2, 0xAAAA);
+  with_bitrate(mgr);
+  with_bitrate(a);
+  CHECK(sb_bitrate_find(SB_NOMINAL_BITRATE, SB_DATA_BITRATE) == 0);
+  CHECK(sb_bitrate_find(500000, 4000000) == -1);
+  CHECK(!sb_set_bitrate(mgr, SB_BITRATE_COUNT));
+
+  /* The manager at entry 3; a new module starts at 0 and listens its way up. */
+  CHECK(sb_set_bitrate(mgr, 3));
+  mgr->auto_start = true;
+  sb_start(mgr, 1);
+  sb_time_producer(mgr, true);
+  CHECK(sb_bitrate(mgr) == 3 && sims[0].rate == 3 && sims[0].mode == SB_CAN_NORMAL);
+  a->auto_start = true;
+  sb_start(a, 5);
+  CHECK(sb_bitrate(a) == -1 && a->state == SB_STATE_BOOTUP && sims[1].mode == SB_CAN_LISTEN);
+  int ms = run_until_rate(a, 3, 4 * SB_BITRATE_LISTEN_MS);
+  printf("  new module: found in %d ms\n", ms);
+  CHECK(ms >= 3 * SB_BITRATE_LISTEN_MS);
+  CHECK(sims[1].mode == SB_CAN_NORMAL);
+  CHECK(a->stored.bitrate == 3 && sims[1].has_flash);
+  run(300);
+  CHECK(sb_remote_state(mgr, 5) == SB_STATE_OPERATIONAL);
+
+  /* Power cycled: it starts at the rate it found last. */
+  a = power_cycle(1);
+  a->auto_start = true;
+  sb_start(a, 5);
+  ms = run_until_rate(a, 3, SB_BITRATE_LISTEN_MS);
+  printf("  power cycled: found in %d ms\n", ms);
+  CHECK(ms >= 0);
+
+  /* The manager restarts at another rate: errors, then a new search. */
+  mgr = power_cycle(0);
+  CHECK(sb_set_bitrate(mgr, 1));
+  mgr->auto_start = true;
+  sb_start(mgr, 1);
+  sb_time_producer(mgr, true);
+  CHECK(mgr->rate.changed);
+  ms = run_until_rate(a, 1, SB_BITRATE_LOST_MS + SB_BITRATE_COUNT * SB_BITRATE_LISTEN_MS + 100);
+  printf("  manager changed rate: found in %d ms\n", ms);
+  CHECK(ms > SB_BITRATE_LOST_MS);
+  run(300);
+  CHECK(sb_remote_state(mgr, 5) == SB_STATE_OPERATIONAL);
+  CHECK(sims[0].bad_sends == 0 && sims[1].bad_sends == 0);
+
+  /* The manager leaves: the bus goes quiet, without errors, and the module stays. */
+  sims[0].on_bus = false;
+  run(2 * SB_BITRATE_LOST_MS);
+  CHECK(sb_bitrate(a) == 1 && a->state == SB_STATE_OPERATIONAL);
+
+  /* A module alone on the bus joins at its last rate after one quiet round. */
+  a = power_cycle(1);
+  a->auto_start = true;
+  sb_start(a, 5);
+  ms = run_until_rate(a, 1, SB_BITRATE_COUNT * SB_BITRATE_LISTEN_MS + 600);
+  printf("  alone on the bus: joined in %d ms\n", ms);
+  CHECK(ms >= (SB_BITRATE_COUNT - 1) * SB_BITRATE_LISTEN_MS);
+  CHECK(a->state == SB_STATE_OPERATIONAL);
+  CHECK(sims[1].bad_sends == 0);
+
+  /* Finding modules by board ID waits for new modules that are still searching. */
+  reset_sim();
+  mgr = add_node(1, 0x1111);
+  sb_node_t *b = add_node(2, 0xBBBB);
+  with_bitrate(mgr);
+  with_bitrate(b);
+  sb_set_bitrate(mgr, 2);
+  mgr->auto_start = true;
+  sb_start(mgr, 1);
+  sb_time_producer(mgr, true);
+  sb_start(b, 0);
+  sb_bus_module_t modules[1] = { { .board_id = 0xBBBB } };
+  uint32_t start = now_ms;
+  CHECK(sb_bus_find(mgr, modules, 1) == 1);
+  printf("  finding a module still searching: %u ms\n", (unsigned)(now_ms - start));
+  CHECK(b->node_id == modules[0].node_id && sb_bitrate(b) == 2);
+  run(50);
+  CHECK(b->state == SB_STATE_OPERATIONAL);
+}
+
+/* Bus time steps each node saw, by sim. */
+static int64_t last_step[MAX_NODES];
+static int step_count[MAX_NODES];
+static void on_step(sb_node_t *n, int64_t step)
+{
+  for (int i = 0; i < sim_count; i++) {
+    if (&sims[i].node == n) {
+      last_step[i] = step;
+      step_count[i]++;
+    }
+  }
+}
+
+static void test_time_election(void)
+{
+  printf("Electing the time producer\n");
+  reset_sim();
+  srand(2);
+  stamp_jitter_ns = 0;
+  now_ms = 9000;
+  memset(step_count, 0, sizeof(step_count));
+  sb_node_t *mgr = add_clock(0x1111, 0, 0x2000);
+  sb_node_t *tnode = add_clock(0x2222, 3, 0x7000000);
+  sb_node_t *f = add_clock(0x3333, 30, 0x40000000);
+  for (int i = 0; i < 3; i++) {
+    sims[i].node.on_time_step = on_step;
+  }
+  sb_start(mgr, 1);
+  sb_start(tnode, 2);
+  sb_start(f, 3);
+  sb_time_source(mgr, SB_TIME_PRIORITY_MANAGER, SB_CLOCK_CRYSTAL, 2000);
+  sb_time_source(tnode, 10, SB_CLOCK_TCXO, 50);
+  CHECK(sb_time_quality(tnode) < sb_time_quality(mgr));
+
+  /* Both start together: after listening, the better one produces. */
+  run(SB_TIME_ELECT_SYNCS * 100 + 20);
+  CHECK(sb_time_producing(tnode) && !sb_time_producing(mgr));
+  run(300);
+  CHECK(sb_time_producing(tnode) && !sb_time_producing(mgr));
+  CHECK(sb_time_synced(f) && sb_time_synced(mgr));
+  const sb_frame_t *t = sent(SB_COB_BUS_TIME, -1);
+  CHECK(t != NULL && (sb_get32_test(&t->data[8]) | ((uint64_t)sb_get32_test(&t->data[12]) << 32)) == sb_time_quality(tnode));
+  run(3000);
+  int64_t apart = time_apart(tnode, f);
+  CHECK(apart > -100 && apart < 100);
+
+  /* The time node goes: the manager takes over, and bus time carries on. */
+  uint32_t steps = f->time.steps;
+  sims[1].on_bus = false;
+  uint32_t gone = now_ms;
+  while (!sb_time_producing(mgr) && now_ms - gone < 1000) {
+    step();
+  }
+  printf("  producer gone: the next took over after %u ms\n", (unsigned)(now_ms - gone));
+  CHECK(sb_time_producing(mgr));
+  run(2000);
+  CHECK(f->time.steps == steps && sb_time_synced(f));
+  apart = time_apart(mgr, f);
+  CHECK(apart > -100 && apart < 100);
+
+  /* The time node comes back (restarted): it follows the manager for a
+   * while, then takes over without a jump. */
+  tnode = power_cycle(1);
+  tnode->on_time_step = on_step;
+  sims[1].on_bus = true;
+  sb_start(tnode, 2);
+  sb_time_source(tnode, 10, SB_CLOCK_TCXO, 50);
+  run(1000);
+  CHECK(sb_time_producing(mgr) && !sb_time_producing(tnode) && sb_time_synced(tnode));
+  uint32_t back = now_ms - 1000;
+  int mgr_steps = step_count[0];
+  while (!sb_time_producing(tnode) && now_ms - back < 4000) {
+    step();
+  }
+  printf("  better clock back: took over after %u ms\n", (unsigned)(now_ms - back));
+  CHECK(sb_time_producing(tnode) && now_ms - back >= SB_TIME_TAKEOVER_MS);
+  run(200);
+  CHECK(!sb_time_producing(mgr));
+  CHECK(f->time.steps == steps);
+  CHECK(step_count[0] == mgr_steps);   /* the old producer follows on without a step */
+  run(2000);
+  apart = time_apart(tnode, f);
+  CHECK(apart > -100 && apart < 100);
+
+  /* The producer sets the time: everyone steps with it and is told. */
+  int fcount = step_count[2], mcount = step_count[0];
+  true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;
+  uint64_t was = sb_time_ns(tnode);
+  CHECK(!sb_time_set(mgr, was));   /* only the producer */
+  CHECK(sb_time_set(tnode, was + 5000000000ULL));
+  CHECK(last_step[1] > 4999000000LL && last_step[1] < 5001000000LL);
+  run(250);
+  CHECK(step_count[2] == fcount + 1 && step_count[0] == mcount + 1);
+  CHECK(last_step[2] > 4999000000LL && last_step[2] < 5001000000LL);
+  apart = time_apart(tnode, f);
+  CHECK(apart > -1000 && apart < 1000);
+
+  /* A small set (100 us) is a step too, not slewed in. */
+  true_ns = (uint64_t)(now_ms - 1) * 1000000u + 950000u;
+  CHECK(sb_time_set(tnode, sb_time_ns(tnode) + 100000));
+  run(250);
+  CHECK(step_count[2] == fcount + 2);
+  CHECK(last_step[2] > 99000 && last_step[2] < 101000);
+  apart = time_apart(tnode, f);
+  CHECK(apart > -1000 && apart < 1000);
+  run(2000);
+  apart = time_apart(tnode, f);
+  CHECK(apart > -100 && apart < 100);
+
+  /* Two equal sources: the lower serial number produces. */
+  sb_time_source(mgr, 10, SB_CLOCK_TCXO, 50);   /* now as good as the time node; 0x1111 < 0x2222 */
+  run(300);
+  CHECK(sb_time_producing(tnode) && !sb_time_producing(mgr));   /* waits before taking over */
+  run(SB_TIME_TAKEOVER_MS);
+  CHECK(sb_time_producing(mgr) && !sb_time_producing(tnode));
+  CHECK(f->time.steps == steps + 2);
+
+  /* A producer that never followed anyone hands over: its time was the bus
+   * time, so it follows on without a step. */
+  reset_sim();
+  memset(step_count, 0, sizeof(step_count));
+  mgr = add_clock(0x1111, 0, 0x2000);
+  mgr->on_time_step = on_step;
+  sb_start(mgr, 1);
+  sb_time_source(mgr, SB_TIME_PRIORITY_MANAGER, SB_CLOCK_CRYSTAL, 2000);
+  run(1000);
+  CHECK(sb_time_producing(mgr));
+  tnode = add_clock(0x2222, 3, 0x7000000);
+  sb_start(tnode, 2);
+  sb_time_source(tnode, 10, SB_CLOCK_TCXO, 50);
+  run(SB_TIME_TAKEOVER_MS + 1000);
+  CHECK(sb_time_producing(tnode) && !sb_time_producing(mgr) && sb_time_synced(mgr));
+  CHECK(step_count[0] == 0);
+}
+
 int main(void)
 {
   test_basic();
   test_usdo();
   test_pdo_link();
-  test_lss();
-  test_id_conflict();
+  test_claim();
+  test_find();
   test_usdo_sizes();
   test_usdo_other_client();
   test_pdo_settings();
   test_collision();
   test_bus_time();
   test_timers();
+  test_time_election();
+  test_bitrate();
+  test_bitrate_change();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

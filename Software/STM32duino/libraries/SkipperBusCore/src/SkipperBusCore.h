@@ -5,7 +5,7 @@
  *
  *   volatile int16_t temperature;
  *   Bus.transmitPDO(1, temperature, 100);   // sent every 100 ms
- *   Bus.begin();                            // node ID from the manager (LSS)
+ *   Bus.begin();                            // claims a free node ID
  *
  * The manager (node ID 1):
  *
@@ -15,9 +15,12 @@
  *
  * For modules picked by board ID, see the SkipperBus library.
  *
- * The bus runs CAN FD at 500 kbit/s, 5 Mbit/s in the data phase. It needs a
- * 120 ohm terminator at each end. SkipperCAN and SkipperBusCore both use
- * the CAN controller: use one or the other in a sketch.
+ * The bus runs CAN FD, by default at 100 kbit/s with 1 Mbit/s in the data
+ * phase, slow so that it works on any wiring. No board sets the rate: each one finds it, and remembers it for
+ * next time. Any board can move the whole bus to another pair from the
+ * table (sb_bitrates in core/sb_rate.c): Bus.setBusRate(1000000, 5000000). It needs a 120 ohm terminator at each end. SkipperCAN and
+ * SkipperBusCore both use the CAN controller: use one or the other in a
+ * sketch.
  */
 #pragma once
 
@@ -79,41 +82,78 @@ public:
   // Go operational without waiting for the manager's NMT start.
   void autoStart(bool on = true);
 
-  // Only for buses other than the Skipper bus.
-  void bitRates(uint32_t nominal, uint32_t data);
-
   // ---- Start ---------------------------------------------------------------
+  //
+  // A module, or a sniffer, first finds the bus's bit rate: it listens on
+  // each rate in the table in turn (a quarter second each, the one it found
+  // last first) without sending anything, and joins the bus at the first
+  // one it hears a frame on. begin() returns at once; the search goes on in
+  // the background, with state() SB_STATE_BOOTUP until it is done. If the
+  // bus later goes wrong (errors and nothing received for half a second,
+  // e.g. the manager restarted at another rate) it searches again.
 
-  // As a module: wait for the manager to give a node ID (or use the one it
-  // gave last time). begin(id) fixes the node ID instead.
+  // As a module: claim a node ID. The board's real name is its identity
+  // (serial number from the chip ID); the node ID is its address on the
+  // bus, picked at start from the free ones (the same as last time if it
+  // can) and changed if another board turns out to have it. begin(id)
+  // fixes the node ID instead.
   bool begin();
   bool begin(uint8_t nodeId);
-  // As the manager: node ID 1, operational at once.
+  // As the manager: node ID 1, operational at once. It finds the bit rate
+  // like every other node; it doesn't set it.
   bool beginManager();
   // Receive every frame on the bus with read(), take no part in the protocol.
   // acknowledge = false: listen only, invisible on the bus.
   bool beginSniffer(bool acknowledge = true);
   void end();
 
-  uint8_t nodeId();         // 255 while unconfigured
+  uint8_t nodeId();         // 255 while claiming one
   uint8_t state();          // SB_STATE_PRE_OPERATIONAL, SB_STATE_OPERATIONAL, ...
   bool operational();
+  // The bus's bit rates in bit/s; 0 while still searching.
+  uint32_t bitRate();
+  uint32_t dataBitRate();
+  // Move the whole bus to these rates (a pair from the table): every board
+  // switches 200 ms later and remembers them. If this board then hears
+  // nobody within a second, it goes back to the last rate it heard others
+  // at. false if the pair isn't in the table, or while still searching.
+  bool setBusRate(uint32_t nominal, uint32_t data);
 
   // ---- Bus time ----------------------------------------------------------------
   //
-  // One clock for the whole bus. The manager sends SYNC every 100 ms with its
-  // time; every other node keeps its own clock in step with it. Bus time
-  // never stops: before the first SYNC a node counts from its own start,
-  // and without a manager it carries on at the rate it learnt. When a
-  // manager turns up, the node takes the manager's time.
+  // One clock for the whole bus. One board, the time producer, sends SYNC
+  // every 100 ms with its time; every other board keeps its own clock in
+  // step with it. Bus time never stops: before the first SYNC a board
+  // counts from its own start, and without a producer it carries on at the
+  // rate it learnt.
   //
   //   digitalWrite(LED_BUILTIN, (Bus.micros() / 500000) % 2);   // blinks in step on every board
   //
   // Bus time is 64 bits and doesn't wrap.
   uint64_t micros();
   uint64_t nanos();
-  bool timeSynced();        // the manager, or its time arrived in the last ~400 ms
-  uint32_t timeSinceSync(); // ms since the manager's time last arrived; 0xFFFFFFFF never
+  bool timeSynced();        // the producer, or its time arrived in the last ~400 ms
+  uint32_t timeSinceSync(); // ms since the producer's time last arrived; 0xFFFFFFFF never
+
+  // Any board can be a time source; the best one on the bus produces. A
+  // clock is better by, in order: priority (lower wins, 255 never produces),
+  // class (SB_CLOCK_LOCKED to GPS, HOLDOVER, TCXO, CRYSTAL, RC), accuracy,
+  // then the lower serial number. Every board is a source by default
+  // (priority 200, crystal, 20 ppm; the manager 128), so a bus always has
+  // a clock. Call before begin to change that (255: never), or
+  // any time the clock changes (lost its GPS lock, say). A source listens
+  // for 0.3 s before it produces; a better one that finds a worse one
+  // producing waits 2 s, then takes over. Bus time carries on through a
+  // change of producer.
+  void timeSource(uint8_t priority, uint8_t clockClass = SB_CLOCK_CRYSTAL, float ppm = 20);
+  bool timeProducer();      // this board produces the bus time now
+  // The producer only: set the bus time (e.g. to the time of day). Every
+  // board steps with it at the next SYNC. false if not the producer.
+  bool setTime(uint64_t busMicros);
+  // Called when this board's bus time jumps: the first time it hears the
+  // producer, a producer far off, or setTime(). step is in micros. Timers
+  // keep their bus times. Runs in an interrupt: keep it short.
+  void onTimeStep(void (*callback)(int64_t step));
 
   // Run a function at a bus time, on every board at the same moment:
   //
@@ -215,6 +255,13 @@ public:
 
   bool online(uint8_t node);
   uint8_t nodeState(uint8_t node);   // SB_STATE_OFFLINE if no heartbeat
+  // Every heartbeat says who sent it: the node ID of the board with this
+  // serial number (board ID), and the serial number of a node; 0 if unknown.
+  uint8_t findNode(uint32_t serial);
+  uint32_t nodeSerial(uint8_t node);
+  // Called when another node boots, changes state or goes offline
+  // (SB_STATE_OFFLINE). Runs in an interrupt: keep it short.
+  void onNodeState(void (*callback)(uint8_t node, uint8_t state));
   // Start this node again whenever it reboots (the manager does this for
   // SkipperBus modules).
   void keepStarted(uint8_t node, bool on = true);
@@ -247,15 +294,6 @@ public:
   bool writeBytes(uint8_t node, uint16_t index, uint8_t sub, const void *data, size_t length);
   uint8_t lastError();   // SB_ABORT_...
 
-  // LSS: find a module that has no node ID yet (false when there are none
-  // left), then give it one. It keeps the ID in its flash.
-  //
-  //   uint32_t identity[4];   // vendor, product, revision, board ID
-  //   while (Bus.lssFind(identity)) Bus.lssAssign(nextId++);
-  //
-  bool lssFind(uint32_t identity[4]);
-  bool lssAssign(uint8_t nodeId);
-
   // ---- Raw CAN ---------------------------------------------------------------
   //
   // For IDs the protocol doesn't use: 0x680-0x6DF, and any 29-bit ID.
@@ -272,18 +310,23 @@ public:
   void handleFrame(const sb_frame_t *frame);
   void handleEmergency(uint8_t id, const sb_emcy_t *e);
   void handleRemoteState(uint8_t id, uint8_t state);
+  void handleTimeStep(int64_t step);
 
 private:
-  bool startController(bool monitor);
+  void startController(int bitRate);
 
   sb_node_t node;
   bool initialized = false;
   bool running = false;
-  uint32_t nominalRate = SB_NOMINAL_BITRATE;
-  uint32_t dataRate = SB_DATA_BITRATE;
   bool serialSet = false;
   uint8_t lastAbort = 0;
   uint32_t restart[4] = {};
+  bool timeSourceSet = false;
+  uint8_t timePriority = SB_TIME_PRIORITY_DEFAULT, timeClass = SB_CLOCK_CRYSTAL;
+  uint16_t timeAccuracy = 2000;
+  void (*timeStepCallback)(int64_t step) = nullptr;
+  void applyTimeSource();
+  void (*nodeStateCallback)(uint8_t node, uint8_t state) = nullptr;
 
   static const int bufferSize = 32;
   CanMessage buffer[bufferSize];
