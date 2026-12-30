@@ -173,6 +173,18 @@ switch for user input.
 A sketch can replace the function by defining its own `SystemClock_Config()`
 with `extern "C"` linkage.
 
+The 32.768 kHz crystal runs at medium-high drive, which it needs to start
+reliably; `SystemClock_Config()` sets this before the RTC can start it.
+
+Each board's test data gives an RTC calibration code. Pass it after
+`rtc.begin()` (STM32RTC) to correct the RTC for that board's crystal:
+
+```cpp
+rtc.setClockSource(STM32RTC::LSE_CLOCK);
+rtc.begin();
+setRtcCalibration(43);   // this board's code; each step is 0.954 ppm
+```
+
 ## Examples
 
 Under *File > Examples > Skipper*, using plain Arduino functions:

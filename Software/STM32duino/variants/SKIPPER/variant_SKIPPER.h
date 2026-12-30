@@ -400,6 +400,20 @@
 #define HSE_VALUE               8000000UL   // X1, 8 MHz crystal
 // X2 is a 32.768 kHz crystal: the HAL default LSE_VALUE applies
 
+// RTC calibration: pass the "RTC calibration code" from the board's test
+// data, after rtc.begin(). Each step is 0.954 ppm (about 0.08 s a day);
+// positive speeds the RTC up, negative slows it down, -511 to +512.
+// Returns false if the RTC isn't running or the code is out of range.
+#ifdef __cplusplus
+extern "C" {
+#else
+#include <stdbool.h>
+#endif
+bool setRtcCalibration(int code);
+#ifdef __cplusplus
+}
+#endif
+
 /*----------------------------------------------------------------------------
  *        Arduino objects - C++ only
  *----------------------------------------------------------------------------*/
