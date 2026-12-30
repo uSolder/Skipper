@@ -201,6 +201,19 @@ WEAK void SystemClock_Config(void)
 
   while (!__HAL_PWR_GET_FLAG(PWR_FLAG_VOSRDY)) {}
 
+  /** LSE drive: the FC-135 crystal (7 pF, 70 kOhm max ESR) needs medium-high
+  * drive, and at low drive it doesn't start on every board. The core starts
+  * the LSE at low drive for the RTC, but it sets LSEON before writing the
+  * drive, and LSEDRV can only be changed while LSEON and LSERDY are both 0
+  * (RM0481). So set it here, before anything starts the LSE, and the core's
+  * later write is ignored. The backup domain keeps it over a reset.
+  */
+  HAL_PWR_EnableBkUpAccess();
+  while (!(PWR->DBPCR & PWR_DBPCR_DBP)) {}
+  if (!(RCC->BDCR & (RCC_BDCR_LSEON | RCC_BDCR_LSERDY))) {
+    __HAL_RCC_LSEDRIVE_CONFIG(RCC_LSEDRIVE_MEDIUMHIGH);
+  }
+
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
@@ -275,6 +288,36 @@ WEAK void SystemClock_Config(void)
   if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK) {
     Error_Handler();
   }
+}
+
+/**
+  * RTC smooth calibration (RM0481, RTC_CALR) over the 32 s window: each step
+  * is 1 pulse in 2^20, 0.954 ppm. CALP adds 512 pulses and CALM takes away
+  * up to 511, so +code is CALP with CALM = 512 - code, and -code is CALM.
+  * The register is in the backup domain: it stays over a reset, and is
+  * cleared with the RTC.
+  */
+bool setRtcCalibration(int code)
+{
+  if (code < -511 || code > 512) {
+    return false;
+  }
+  if (!(RCC->BDCR & RCC_BDCR_RTCEN) || !(RCC->APB3ENR & RCC_APB3ENR_RTCAPBEN)) {
+    return false;  // rtc.begin() first
+  }
+  HAL_PWR_EnableBkUpAccess();
+  RTC->WPR = 0xCA;
+  RTC->WPR = 0x53;
+  uint32_t start = HAL_GetTick();
+  while (RTC->ICSR & RTC_ICSR_RECALPF) {  // a calibration change still pending
+    if (HAL_GetTick() - start > 1000) {
+      RTC->WPR = 0xFF;
+      return false;
+    }
+  }
+  RTC->CALR = (code > 0) ? (RTC_CALR_CALP | (uint32_t)(512 - code)) : (uint32_t)(-code);
+  RTC->WPR = 0xFF;
+  return true;
 }
 
 #ifdef __cplusplus
